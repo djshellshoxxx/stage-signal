@@ -1,5 +1,11 @@
 # StageSignal
 
+<!-- CDL branding -->
+<p><a href="https://djshellshoxxx.github.io/circuitdriftlabs/"><img src="branding/cdl-mark.svg" width="40" height="40" alt="Circuit Drift Labs"></a></p>
+
+**[Circuit Drift Labs](https://djshellshoxxx.github.io/circuitdriftlabs/)** · [All projects](https://djshellshoxxx.github.io/circuitdriftlabs/#projects) · [Branding guide](CDL-BRANDING.md)
+<!-- /CDL branding -->
+
 StageSignal is a cross-platform live-performance visualiser, video mixer, show controller, recorder and lighting controller for DJs, bands and small venues. The operator works on the primary screen; the audience sees a separate output. Audio, camera, text, imported media, MIDI, lighting, recording and optional broadcasting form one operator workflow.
 
 ## Status
