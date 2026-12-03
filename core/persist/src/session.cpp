@@ -87,7 +87,7 @@ Result<ParsedShow> ShowSession::acceptRestore(const RestoreProposal& p) {
     ShowStore copy(store_.fs(), store_.clock(), p.restoredCopyPath);
     JsonWriteOptions opt;
     opt.extras = p.extras;
-    if (auto st = copy.save(p.doc, opt); !st.ok()) return st.error();
+    if (auto st = copy.saveNewCopy(p.doc, opt); !st.ok()) return st.error();
     store_.fs().remove(store_.recoveryPath());
     store_.fs().remove(store_.sessionLockPath());
     ParsedShow out;

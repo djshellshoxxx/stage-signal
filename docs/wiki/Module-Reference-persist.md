@@ -26,7 +26,7 @@
 
 ## Tests
 
-`tests/unit/persist`: 78 doctest cases in `test_bundle.cpp`, `test_misc.cpp`, `test_session.cpp`, `test_show_json.cpp` and `test_store.cpp`, with `fixtures.hpp`. Includes crash/disk-full fault injection and native Linux occupied-file/link preservation. See the current [handoff](../HANDOFF.md) for executed results and platform boundaries.
+`tests/unit/persist`: 83 doctest cases in `test_bundle.cpp`, `test_misc.cpp`, `test_session.cpp`, `test_show_json.cpp` and `test_store.cpp`, with `fixtures.hpp`. Includes crash/disk-full fault injection and native Linux occupied-file/link preservation at creation and restore publication. See the current [handoff](../HANDOFF.md) for executed results and platform boundaries.
 
 ## Status (from `docs/specs/persist.md`)
 

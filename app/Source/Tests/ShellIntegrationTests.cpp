@@ -9,9 +9,11 @@
 #include "App/AppController.h"
 #include "App/SampleShow.h"
 #include "App/ShellState.h"
+#include "Engine/Desktop/DesktopSystem.h"
 #include "Engine/Fakes.h"
 #include "Tests/SelfTest.h"
 #include "ss/base/sha256.hpp"
+#include "ss/persist/session.hpp"
 #include "nlohmann/json.hpp"
 
 namespace ss::app {
@@ -212,6 +214,77 @@ SelfTestResult recoveryMarker() {
     const bool rec = c2.inRecovery();
     c2.stop();
     return rec ? fail("clean shutdown still triggered Recovery") : pass("stale lock => paused Recovery, nothing armed, click leaves it; clean stop removes the lock");
+}
+
+SelfTestResult restoreAutosaveWith(std::shared_ptr<IDurableFileSystem> fs) {
+    TempDir td;
+    auto adapters = makeFakeAdapterSet(false);
+    adapters.files = fs;
+    auto cfg = headlessCfg(td.path());
+    cfg.showPath = ss::persist::joinPath(td.path(), u8"concert-\u00e9.stagesignal");
+    ss::persist::ShowSession source(*fs, *adapters.clock, cfg.showPath);
+    auto doc = makeBuiltInSampleShow();
+    doc.name = "Saved concert";
+    if (!source.saveNow(doc).ok() || !source.open().ok()) return fail("could not prepare the saved show and session");
+    doc.name = "Recovered concert";
+    if (!source.store().writeRecovery(doc).ok()) return fail("could not prepare the autosave");
+    const auto primary = fs->readFile(cfg.showPath, ss::model::Limits::kMaxJsonBytes);
+    if (!primary) return fail("could not read original bytes");
+    const std::string copy = cfg.showPath + ".restored";
+    const std::string sidecar = "separate copy autosave";
+    if (!fs->writeFile(copy + ".recovery", sidecar, true).ok()) return fail("could not prepare the copy sidecar");
+
+    Catcher cat;
+    AppController c(std::move(adapters), cfg);
+    c.ui().addListener(&cat);
+    if (!c.start().ok()) return fail("start");
+    if (!waitFor([&] {
+        const auto s = c.ui().snapshot();
+        return s && s->recovery && s->recoveryInfo.autosaveAvailable && s->show.paused
+            && s->lighting.state == LightingUiState::Disarmed
+            && s->record.state == RecordUiState::Off && s->broadcast.state == BroadcastUiState::Off;
+    }, 3000)) return fail("autosave proposal did not start paused with recording and broadcast off");
+    if (c.lighting().armed() || c.midi().outputEnabled()) return fail("an output was armed before restore");
+
+    AppCommand cmd;
+    cmd.kind = AppCommandKind::RecoveryRestoreAutosave;
+    bool ok = false;
+    std::string message;
+    const auto occupied = fs->writeNewFile(copy, "another writer", true);
+    if (!occupied || !occupied.value()) return fail("could not prepare a competing copy");
+    if (!runCommand(c, cat, cmd, &ok) || ok || !c.inRecovery()) return fail("occupied copy did not keep Recovery active");
+    const auto rejected = c.ui().snapshot();
+    if (!rejected || rejected->lighting.state != LightingUiState::Disarmed
+        || rejected->record.state != RecordUiState::Off || rejected->broadcast.state != BroadcastUiState::Off
+        || c.lighting().armed() || c.midi().outputEnabled()) return fail("a rejected restore armed an output");
+    if (fs->readFile(copy, 64).valueOr("") != "another writer" || !fs->exists(source.store().recoveryPath())
+        || !fs->exists(source.store().sessionLockPath())) return fail("failed restore changed the copy or consumed recovery");
+    if (!fs->remove(copy).ok()) return fail("could not release the competing copy");
+
+    if (!runCommand(c, cat, cmd, &ok, &message) || !ok) return fail("restore command failed: " + message);
+    if (!waitFor([&] {
+        const auto s = c.ui().snapshot();
+        return s && !s->recovery && s->showFile.name == doc.name && s->showFile.fileName == ss::persist::baseName(copy)
+            && s->lighting.state == LightingUiState::Disarmed
+            && s->record.state == RecordUiState::Off && s->broadcast.state == BroadcastUiState::Off;
+    }, 3000)) return fail("restored copy did not become the active show");
+    if (c.lighting().armed() || c.midi().outputEnabled()) return fail("restored show armed an output");
+    const auto restored = source.store().loadFile(copy);
+    if (!restored || restored.value().parsed.doc.name != doc.name) return fail("restored show missing on disk");
+    if (fs->readFile(cfg.showPath, ss::model::Limits::kMaxJsonBytes).valueOr("") != primary.value()) return fail("original show changed");
+    if (fs->exists(source.store().recoveryPath()) || fs->exists(source.store().sessionLockPath())) return fail("original recovery still pending");
+    if (fs->readFile(copy + ".recovery", 64).valueOr("") != sidecar) return fail("copy autosave changed during restore");
+    c.ui().removeListener(&cat);
+    c.stop();
+    return pass();
+}
+
+SelfTestResult restoreAutosaveAdapters() {
+    auto standard = restoreAutosaveWith(std::make_shared<StdDurableFileSystem>());
+    if (!standard.ok) return fail("standard filesystem: " + standard.detail);
+    auto durable = restoreAutosaveWith(std::make_shared<FsyncDurableFileSystem>());
+    if (!durable.ok) return fail("durable filesystem: " + durable.detail);
+    return pass("both filesystem adapters preserve a competing copy and open the restored show on retry");
 }
 
 SelfTestResult showPersistence() {
@@ -506,6 +579,7 @@ void registerShellIntegrationTests(SelfTestRegistry& r) {
     r.add("shell: true-peak limiter is opt-in", truePeakOptIn);
     r.add("shell: overrides travel with the state", overridesTravelWithState);
     r.add("shell: recovery marker", recoveryMarker);
+    r.add("shell: restore autosave through desktop filesystems", restoreAutosaveAdapters);
     r.add("shell: show persistence", showPersistence);
     r.add("shell: secondary mode", secondaryMode);
     r.add("shell: shutdown stuck writer", shutdownStuckWriter);

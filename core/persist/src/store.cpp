@@ -101,6 +101,30 @@ Status ShowStore::rotateBackups(const std::string& previousBytes) {
     return atomicWriteFile(fs_, backupPath(1), previousBytes);
 }
 
+Result<std::string> ShowStore::writeVerifiedTemp(const std::string& json) {
+    const std::string bytes = makeEnvelope(json, "save", clock_.wallUnixNs() / kNsPerMs);
+    const auto created = writeTemp(fs_, path_, bytes);
+    if (!created.ok()) return created.error();
+    const auto& tmp = created.value();
+    const auto back = fs_.readFile(tmp, kMaxFileBytes);
+    if (back && back.value() == bytes) {
+        const auto body = openEnvelope(back.value());
+        if (body && showFromJson(body.value())) return created;
+    }
+    fs_.remove(tmp);
+    return makeError(ErrorCategory::InternalFault, "save verification failed; previous file kept", Recoverability::Retryable);
+}
+
+Status ShowStore::saveNewCopy(const model::ShowDocument& doc, const JsonWriteOptions& opt) {
+    auto json = showToJson(doc, opt);
+    if (!json) return json.error();
+    const auto staged = writeVerifiedTemp(json.value());
+    if (!staged.ok()) return staged.error();
+    const auto result = fs_.publishNewFile(staged.value(), path_);
+    if (!result.ok()) fs_.remove(staged.value());
+    return result;
+}
+
 Status ShowStore::save(const model::ShowDocument& doc, const JsonWriteOptions& opt) {
     auto json = showToJson(doc, opt);
     if (!json) return json.error();
@@ -123,16 +147,9 @@ Status ShowStore::save(const model::ShowDocument& doc, const JsonWriteOptions& o
         }
     }
 
-    const std::string bytes = makeEnvelope(json.value(), "save", clock_.wallUnixNs() / kNsPerMs);
-    const auto created = writeTemp(fs_, path_, bytes);
+    const auto created = writeVerifiedTemp(json.value());
     if (!created.ok()) return created.error();
     const auto& tmp = created.value();
-    {   // validate what is actually on disk
-        auto back = fs_.readFile(tmp, kMaxFileBytes);
-        bool ok = back.ok() && back.value() == bytes;
-        if (ok) { auto body = openEnvelope(back.value()); ok = body.ok() && showFromJson(body.value()).ok(); }
-        if (!ok) { fs_.remove(tmp); return makeError(ErrorCategory::InternalFault, "save verification failed; previous file kept", Recoverability::Retryable); }
-    }
     if (previousValid) {
         if (auto st = rotateBackups(previous); !st.ok()) { fs_.remove(tmp); return st; }
     }

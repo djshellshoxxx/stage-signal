@@ -85,7 +85,7 @@ Priorities are not repeated per row here; P0 requirements are: REQ-A02, REQ-A10,
 | REQ-B05 | broadcast (MOD-12) | `REQ-B05: ...` doctest (T-CAST) | Specified | spec v0.1 sec 15, 16; app-adapters 8.3; app-ui 5.5 |
 | REQ-B06 | broadcast (MOD-12) | `REQ-B06: ...` doctest (T-OFFLINE) | Specified | spec v0.1 sec 15, 16; app-shell 9 |
 | REQ-B07 | broadcast (MOD-12) | `REQ-B07: ...` doctest (T-CAST) | Specified | spec v0.1 sec 15, 16; research-deferred (RTP) |
-| REQ-X01 | persist / show / app (MOD-13/04) | Save/read/restore failure injection; native link/collision checks; overlay state round trip (T-DATA) | In progress | Unreadable/newer primaries protected; temporary files exclusively created with bounded collision retry; bundle import and legacy sizes validated. Backup rotation, restore commit race, cleanup and directory durability remain (HANDOFF). |
+| REQ-X01 | persist / show / app (MOD-13/04) | Save/read/restore failure injection; native link/collision checks; overlay state round trip (T-DATA) | In progress | Unreadable/newer primaries protected; temporary files exclusively created; verified restore copies committed without replacement; bundle import and legacy sizes validated. Backup rotation, cleanup, dangling-name retry and directory durability remain (HANDOFF). |
 | REQ-X02 | app (shell/UI) (MOD-01) | `REQ-X02: ...` doctest (T-UI) | Specified | spec v0.1 sec 8, 16-19; app-ui 6, 7, 8 |
 | REQ-X03 | media (MOD-07) | `REQ-X03: ...` doctest (T-FAULT) | Specified | spec v0.1 sec 8, 16-19; app-shell 8 |
 | REQ-X04 | security (MOD-15) | `REQ-X04: ...` doctest (T-SEC) | Specified | spec v0.1 sec 8, 16-19; app-adapters 6.1 |

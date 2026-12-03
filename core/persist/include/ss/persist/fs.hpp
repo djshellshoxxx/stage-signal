@@ -27,6 +27,12 @@ public:
     }
     // Atomically replaces `to` with `from` (same directory / filesystem).
     virtual Status rename(const std::string& from, const std::string& to) = 0;
+    // Atomically publish a closed, caller-owned regular file at a vacant sibling name.
+    // Failure preserves the staged file and the destination. On success the destination is
+    // committed and the caller must leave the staged name alone (cleanup is best effort).
+    virtual Status publishNewFile(const std::string&, const std::string&) {
+        return makeError(ErrorCategory::UnsupportedCapability, "exclusive file publication is unavailable");
+    }
     virtual Status remove(const std::string& path) = 0;          // idempotent
     virtual bool exists(const std::string& path) = 0;
     virtual Result<std::vector<std::string>> listDir(const std::string& dir) = 0;   // file names, sorted
@@ -45,6 +51,7 @@ public:
     Status writeFile(const std::string& path, const std::string& data, bool flush) override;
     Result<bool> writeNewFile(const std::string& path, const std::string& data, bool flush) override;
     Status rename(const std::string& from, const std::string& to) override;
+    Status publishNewFile(const std::string& staged, const std::string& destination) override;
     Status remove(const std::string& path) override;
     bool exists(const std::string& path) override;
     Result<std::vector<std::string>> listDir(const std::string& dir) override;
@@ -66,6 +73,7 @@ public:
     Status writeFile(const std::string& path, const std::string& data, bool flush) override;
     Result<bool> writeNewFile(const std::string& path, const std::string& data, bool flush) override;
     Status rename(const std::string& from, const std::string& to) override;
+    Status publishNewFile(const std::string& staged, const std::string& destination) override;
     Status remove(const std::string& path) override;
     bool exists(const std::string& path) override;
     Result<std::vector<std::string>> listDir(const std::string& dir) override;

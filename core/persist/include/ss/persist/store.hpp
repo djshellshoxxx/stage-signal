@@ -54,6 +54,8 @@ public:
     ShowStore(IFileSystem& fs, const IClock& clock, std::string path);
 
     Status save(const model::ShowDocument& doc, const JsonWriteOptions& opt = JsonWriteOptions{});
+    // Restore creates a verified new copy while preserving existing leaves and sidecars.
+    Status saveNewCopy(const model::ShowDocument& doc, const JsonWriteOptions& opt);
     // Autosave target: atomic, own file, never touches the user's file or its backups.
     Status writeRecovery(const model::ShowDocument& doc, const JsonWriteOptions& opt = JsonWriteOptions{});
     // Primary first, then newest valid backup. A primary from a newer format is reported, never skipped.
@@ -70,6 +72,7 @@ public:
     const IClock& clock() const { return clock_; }
 
 private:
+    Result<std::string> writeVerifiedTemp(const std::string& json);
     Status rotateBackups(const std::string& previousBytes);
     IFileSystem& fs_;
     const IClock& clock_;

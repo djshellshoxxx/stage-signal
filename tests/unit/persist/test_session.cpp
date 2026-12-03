@@ -18,6 +18,33 @@ struct Env {
         return session.tickAutosave([&](model::ShowDocument& d, JsonWriteOptions&) { ++snapshots; d = fx::sampleDoc(name); });
     }
 };
+
+// Schedule a second writer between the restore copy's readback and its publication.
+struct ConcurrentCopyFs final : IFileSystem {
+    MemFileSystem files;
+    std::string destination;
+    bool inserted = false;
+    bool supportsPublication = true;
+
+    Result<std::string> readFile(const std::string& path, std::uint64_t limit) override {
+        auto result = files.readFile(path, limit);
+        if (result && !destination.empty() && !inserted && path == destination + ".tmp") {
+            files.put(destination, "other writer");
+            inserted = true;
+        }
+        return result;
+    }
+    Status writeFile(const std::string& p, const std::string& data, bool flush) override { return files.writeFile(p, data, flush); }
+    Result<bool> writeNewFile(const std::string& p, const std::string& data, bool flush) override { return files.writeNewFile(p, data, flush); }
+    Status rename(const std::string& a, const std::string& b) override { return files.rename(a, b); }
+    Status publishNewFile(const std::string& staged, const std::string& target) override {
+        return supportsPublication ? files.publishNewFile(staged, target) : IFileSystem::publishNewFile(staged, target);
+    }
+    Status remove(const std::string& p) override { return files.remove(p); }
+    bool exists(const std::string& p) override { return files.exists(p); }
+    Result<std::vector<std::string>> listDir(const std::string& p) override { return files.listDir(p); }
+    Status createDirs(const std::string& p) override { return files.createDirs(p); }
+};
 }  // namespace
 
 TEST_CASE("REQ-X01: autosave waits 30 s after the first change and then writes only the recovery file") {
@@ -80,7 +107,7 @@ TEST_CASE("REQ-X01: explicit save failure preserves dirty state and the old file
     e.session.noteChanged();
     CHECK(e.session.dirty());
     e.fs.resetOpCount();
-    MemFileSystem::Fault f; f.atOp = 4; f.kind = MemFileSystem::FaultKind::DiskFull;   // ops 1-3 are stale-temp cleanup; 4 writes the temp file
+    MemFileSystem::Fault f; f.atOp = 4; f.kind = MemFileSystem::FaultKind::DiskFull;   // the fourth operation publishes the backup temporary file
     e.fs.setFault(f);
     const auto st = e.session.saveNow(fx::sampleDoc("v2"));
     REQUIRE_FALSE(st.ok());
@@ -153,6 +180,88 @@ TEST_CASE("REQ-X01: restore preserves a copy path occupied after the proposal") 
     CHECK(retry.value()->restoredCopyPath != path);
     REQUIRE(e.session.acceptRestore(*retry.value()).ok());
     CHECK(e.fs.get(path) == existing);
+}
+
+TEST_CASE("REQ-X01: restore preserves a competing file published during readback") {
+    ConcurrentCopyFs fs;
+    REQUIRE(fs.createDirs("/shows").ok());
+    FakeClock clock;
+    ShowSession session(fs, clock, kPath);
+    REQUIRE(session.saveNow(fx::sampleDoc("original")).ok());
+    REQUIRE(session.open().ok());
+    REQUIRE(session.store().writeRecovery(fx::sampleDoc("unsaved work")).ok());
+    const auto proposal = session.detectRecovery();
+    REQUIRE(proposal.ok());
+    REQUIRE(proposal.value().has_value());
+    fs.destination = proposal.value()->restoredCopyPath;
+    const auto primary = fs.files.get(kPath);
+    const auto recovery = fs.files.get(session.store().recoveryPath());
+    const auto marker = fs.files.get(session.store().sessionLockPath());
+    fs.files.put(fs.destination + ".recovery", "other recovery");
+
+    const auto restored = session.acceptRestore(*proposal.value());
+    REQUIRE(fs.inserted);
+    CHECK_FALSE(restored.ok());
+    CHECK(fs.files.get(fs.destination) == "other writer");
+    CHECK(fs.files.get(fs.destination + ".recovery") == "other recovery");
+    CHECK_FALSE(fs.exists(fs.destination + ".tmp"));
+    CHECK(fs.files.get(kPath) == primary);
+    CHECK(fs.files.get(session.store().recoveryPath()) == recovery);
+    CHECK(fs.files.get(session.store().sessionLockPath()) == marker);
+}
+
+TEST_CASE("REQ-X01: a backend without exclusive publication preserves the recovery") {
+    ConcurrentCopyFs fs;
+    fs.supportsPublication = false;
+    REQUIRE(fs.createDirs("/shows").ok());
+    FakeClock clock;
+    ShowSession session(fs, clock, kPath);
+    REQUIRE(session.open().ok());
+    REQUIRE(session.store().writeRecovery(fx::sampleDoc()).ok());
+    const auto proposal = session.detectRecovery();
+    REQUIRE(proposal.ok());
+    REQUIRE(proposal.value().has_value());
+    const auto failed = session.acceptRestore(*proposal.value());
+    REQUIRE_FALSE(failed.ok());
+    CHECK(failed.error().category == ErrorCategory::UnsupportedCapability);
+    CHECK_FALSE(fs.exists(proposal.value()->restoredCopyPath));
+    CHECK_FALSE(fs.exists(proposal.value()->restoredCopyPath + ".tmp"));
+    CHECK(fs.exists(session.store().sessionLockPath()));
+    CHECK(fs.exists(session.store().recoveryPath()));
+}
+
+TEST_CASE("REQ-X01: failed restore publication leaves recovery available for retry") {
+    Env e;
+    REQUIRE(e.session.open().ok());
+    JsonWriteOptions options;
+    options.extras.metadataJson = R"({"note":"preserved"})";
+    options.extras.migrationHistory = {"1->2"};
+    REQUIRE(e.session.store().writeRecovery(fx::sampleDoc("unsaved work"), options).ok());
+    const auto proposal = e.session.detectRecovery();
+    REQUIRE(proposal.ok());
+    REQUIRE(proposal.value().has_value());
+    const auto& copy = proposal.value()->restoredCopyPath;
+    const auto recovery = e.fs.get(e.session.store().recoveryPath());
+    const auto marker = e.fs.get(e.session.store().sessionLockPath());
+    e.fs.put(copy + ".recovery", "separate autosave");
+
+    e.fs.resetOpCount();
+    e.fs.setFault({2, MemFileSystem::FaultKind::DiskFull}); // temp creation succeeds, publication fails
+    const auto failed = e.session.acceptRestore(*proposal.value());
+    REQUIRE_FALSE(failed.ok());
+    CHECK(failed.error().category == ErrorCategory::DiskFull);
+    CHECK_FALSE(e.fs.exists(copy));
+    CHECK_FALSE(e.fs.exists(copy + ".tmp"));
+    CHECK(e.fs.get(e.session.store().sessionLockPath()) == marker);
+    CHECK(e.fs.get(e.session.store().recoveryPath()) == recovery);
+    e.fs.clearFault();
+    REQUIRE(e.session.acceptRestore(*proposal.value()).ok());
+    const auto saved = e.session.store().loadFile(copy);
+    REQUIRE(saved.ok());
+    CHECK(saved.value().parsed.doc.name == "unsaved work");
+    CHECK(saved.value().parsed.extras.metadataJson == options.extras.metadataJson);
+    CHECK(saved.value().parsed.extras.migrationHistory == options.extras.migrationHistory);
+    CHECK(e.fs.get(copy + ".recovery") == "separate autosave");
 }
 
 TEST_CASE("REQ-X01: invalid autosave extras leave the previous recovery intact") {

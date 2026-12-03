@@ -60,8 +60,16 @@ tick writes only `.recovery`. Failure keeps the document dirty, keeps the previo
 another window. `ShowSession::saveNow` failure keeps `dirty()`, keeps the old file, exposes `lastError()`.
 `detectRecovery` offers a proposal only for a valid, checksummed `.recovery` that is newer than the saved file or follows an unclean exit
 (`.session` left behind). `RestoreProposal` carries `startDisarmed=true`, `lightingArmed/broadcastLive/recordingActive=false`.
-`acceptRestore` writes an explicit copy `<path>.restored[-n]` (never over the original), then drops recovery and lock. If the proposed copy path becomes occupied,
-recovery remains available to propose another copy.
+`acceptRestore` stages, flushes and verifies a complete show before atomically publishing the proposed
+`<path>.restored[-n]` copy at an unused name. If another writer occupies the name before publication, the
+copy fails and that entry, the original show, recovery and session marker are preserved. A successful copy
+preserves existing copy-side backups and autosaves. Only then does the session remove its original recovery and marker.
+
+The native backend requests exclusive rename on Linux and macOS and a same-volume, no-replace move on Windows.
+Where exclusive rename is unavailable on POSIX, a hard link can publish the verified file. Failure to unlink
+its stage after that commit can leave an extra temporary name. Filesystems without either operation report an
+error. The existing trusted-directory and power-loss limits apply. A dangling symlink at the proposed name
+is preserved at commit and may be proposed again until that directory entry is moved.
 
 ## Migration (`migration.hpp`)
 `MigrationRegistry` of pure JSON-text -> JSON-text steps. `planMigration` -> `applyMigration`: backup of the exact original bytes first
