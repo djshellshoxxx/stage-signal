@@ -174,13 +174,38 @@ ss::model::ShowDocument overlayDocument(const std::string& name, bool first, boo
     return d;
 }
 
+bool selectIndependentBlackField(AppController& c, const std::string& name) {
+    // Independent outputs intentionally start idle and do not follow the primary Auto scene. Wait for the
+    // newly installed empty root before submitting, because installing a show clears the previous action queue.
+    if (!waitPoll(c, [&] {
+        const auto s = c.ui().snapshot();
+        const auto* output = s ? s->show.output(2) : nullptr;
+        return s && s->showFile.name == name && output && !output->hasScene;
+    }, 4000)) return false;
+    ss::Action select;
+    select.actionId = ss::id(ss::ActionId::SceneSelect); select.source = ss::ActionSource::Ui;
+    select.target = 2; select.fixtureId = 1;
+    if (!c.ui().submitAction(select).result.queued) return false;
+    if (!waitPoll(c, [&] {
+        const auto s = c.ui().snapshot();
+        const auto* output = s ? s->show.output(2) : nullptr;
+        return output && output->hasScene && output->sceneId == 1;
+    }, 4000)) return false;
+    // Retire any idle frame that was already in flight when CONTROL published the scene.
+    const auto afterSelection = c.clock().nowMonotonic();
+    return waitPoll(c, [&] {
+        const auto a = c.ui().latestFrame(1), b = c.ui().latestFrame(2);
+        return a && b && a->info.producedNs > afterSelection && b->info.producedNs > afterSelection;
+    }, 4000);
+}
+
 bool overlayStateMatches(AppController& c, const std::string& name, bool first, bool second) {
     const auto s = c.ui().snapshot();
     if (!s || s->showFile.name != name || !s->show.tempo.valid() || !s->show.key.valid()) return false;
     for (OutputId id : {OutputId{1}, OutputId{2}}) {
         const bool expected = id == 1 ? first : second;
         const auto* state = s->show.output(id);
-        if (!state || state->showBpmKey != expected) return false;
+        if (!state || !state->hasScene || state->sceneId != 1 || state->params.brightness != 0.f || state->showBpmKey != expected) return false;
         bool found = false;
         for (const auto& output : s->outputs) if (output.id == id) { found = true; if (output.showBpmKey != expected) return false; }
         if (!found) return false;
@@ -201,11 +226,12 @@ SelfTestResult overlayEditsTravelWithState() {
         AppController a(makeFakeAdapterSet(false), cfg);
         REQUIRE_T(a.start().ok(), "start original controller");
         REQUIRE_T(a.loadShow(overlayDocument("Overlay saved", false, false)).ok(), "load overlay show");
+        REQUIRE_T(selectIndependentBlackField(a, "Overlay saved"), "select independent scene after load");
         REQUIRE_T(waitPoll(a, [&] { return overlayStateMatches(a, "Overlay saved", false, false); }, 4000), "initial overlay state did not reach both rendered outputs");
         ss::Action action;
         action.actionId = ss::id(ss::ActionId::ToggleOverlayBpmKey); action.source = ss::ActionSource::Ui;
         action.target = 2; action.value = 1.0;
-        a.ui().submitAction(action);
+        REQUIRE_T(a.ui().submitAction(action).result.queued, "queue targeted overlay edit");
         REQUIRE_T(waitPoll(a, [&] { return overlayStateMatches(a, "Overlay saved", false, true); }, 4000), "targeted overlay edit did not reach snapshot and rendered pixels");
         const auto encoded = a.getStateBlob();
         REQUIRE_T(encoded.ok(), "save plugin state");
@@ -219,6 +245,7 @@ SelfTestResult overlayEditsTravelWithState() {
     AppController restored(makeFakeAdapterSet(false), cfg);
     REQUIRE_T(restored.setStateBlob(blob.data(), blob.size()).ok(), "stage restored plugin state");
     REQUIRE_T(restored.start().ok(), "start restored controller");
+    REQUIRE_T(selectIndependentBlackField(restored, "Overlay saved"), "select independent scene after restore");
     const bool ok = waitPoll(restored, [&] { return overlayStateMatches(restored, "Overlay saved", false, true); }, 4000);
     restored.stop();
     REQUIRE_T(ok, "restored overlay state did not reach snapshots and rendered pixels");
@@ -231,10 +258,12 @@ SelfTestResult showReloadReplacesOutputPolicies() {
     REQUIRE_T(c.start().ok(), "start");
     auto current = overlayDocument("Overlay A", true, false);
     REQUIRE_T(c.loadShow(current).ok(), "load first show");
+    REQUIRE_T(selectIndependentBlackField(c, current.name), "select independent scene in first show");
     REQUIRE_T(waitPoll(c, [&] { return overlayStateMatches(c, current.name, true, false); }, 4000), "first show policies did not reach rendered outputs");
     // Reuse the same logical IDs. Route count cannot identify whether a different show was loaded.
     current = overlayDocument("Overlay B", false, true);
     REQUIRE_T(c.loadShow(current).ok(), "load second show");
+    REQUIRE_T(selectIndependentBlackField(c, current.name), "select independent scene in second show");
     REQUIRE_T(waitPoll(c, [&] { return overlayStateMatches(c, current.name, false, true); }, 4000), "reloaded show retained the previous output policies");
     for (bool chained : {false, true}) {
         auto invalid = current;
