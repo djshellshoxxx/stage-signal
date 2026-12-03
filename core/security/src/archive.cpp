@@ -11,6 +11,14 @@ namespace {
 Error bad(const char* why) { return makeError(ErrorCategory::InvalidArgument, std::string("archive path rejected: ") + why); }
 Error exhausted(const char* why) { return makeError(ErrorCategory::ResourceExhausted, std::string("archive limit exceeded: ") + why); }
 
+bool exceedsRatio(std::uint64_t uncompressed, std::uint64_t compressed, const ArchiveLimits& limits) {
+    if (compressed == 0) return uncompressed != 0;
+    if (uncompressed <= limits.ratioFloorBytes) return false;
+    // Compare exactly without multiplying 64-bit metadata.
+    const auto ratio = uncompressed / compressed;
+    return ratio > limits.maxRatio || (ratio == limits.maxRatio && uncompressed % compressed != 0);
+}
+
 bool segChar(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '.' || c == '_' || c == '-';
 }
@@ -64,16 +72,16 @@ Result<std::string> canonicalMemberPath(const std::string& raw, const ArchiveLim
 
 Status checkArchiveHeader(std::uint64_t entryCount, std::uint64_t totalUncompressed, std::uint64_t totalCompressed,
                           const ArchiveLimits& limits) {
+    if (limits.maxRatio == 0) return makeError(ErrorCategory::InvalidArgument, "archive maximum ratio must be positive");
     if (entryCount > limits.maxEntries) return exhausted("entry count");
     if (totalUncompressed > limits.maxTotalUncompressed) return exhausted("total uncompressed size");
-    if (totalUncompressed > limits.ratioFloorBytes) {
-        if (totalCompressed == 0 || totalUncompressed / limits.maxRatio > totalCompressed) return exhausted("compression ratio");
-    }
+    if (exceedsRatio(totalUncompressed, totalCompressed, limits)) return exhausted("compression ratio");
     return okStatus();
 }
 
 Result<std::vector<ValidatedEntry>> validateArchive(const std::vector<ArchiveEntryInfo>& entries, const ArchiveLimits& limits) {
-    if (entries.size() > limits.maxEntries) return exhausted("entry count");   // before any per-entry work
+    const auto header = checkArchiveHeader(entries.size(), 0, 0, limits);
+    if (!header) return header.error();
     std::vector<ValidatedEntry> out;
     out.reserve(entries.size());
     std::unordered_set<std::string> seen;
@@ -95,13 +103,13 @@ Result<std::vector<ValidatedEntry>> validateArchive(const std::vector<ArchiveEnt
         if (!v.isDirectory) {
             fileKeys.insert(v.foldKey);
             if (e.uncompressedSize > limits.maxEntryUncompressed) return exhausted("entry size");
-            if (e.uncompressedSize > limits.ratioFloorBytes &&
-                (e.compressedSize == 0 || e.uncompressedSize / limits.maxRatio > e.compressedSize))
+            if (exceedsRatio(e.uncompressedSize, e.compressedSize, limits))
                 return exhausted("entry compression ratio");
             if (e.uncompressedSize > limits.maxTotalUncompressed - std::min(totalU, limits.maxTotalUncompressed))
                 return exhausted("total uncompressed size");
             totalU += e.uncompressedSize;
-            totalC = (e.compressedSize > UINT64_MAX - totalC) ? UINT64_MAX : totalC + e.compressedSize;
+            if (e.compressedSize > UINT64_MAX - totalC) return exhausted("total compressed size");
+            totalC += e.compressedSize;
         }
         out.push_back(std::move(v));
     }
@@ -113,7 +121,7 @@ Result<std::vector<ValidatedEntry>> validateArchive(const std::vector<ArchiveEnt
             ++pos;
         }
     }
-    if (totalU > limits.ratioFloorBytes && (totalC == 0 || totalU / limits.maxRatio > totalC))
+    if (exceedsRatio(totalU, totalC, limits))
         return exhausted("overall compression ratio");
     return out;
 }

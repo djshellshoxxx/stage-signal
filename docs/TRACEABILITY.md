@@ -28,11 +28,11 @@ Priorities are not repeated per row here; P0 requirements are: REQ-A02, REQ-A10,
 | REQ-A06 | show (MOD-04) | `REQ-A06: ...` doctest (T-SHOW) | Specified | spec v0.1 sec 6, 10, 12 |
 | REQ-A07 | audio / dynamics (MOD-03) | `REQ-A07: ...` doctest (T-KEY) | Specified | spec v0.1 sec 6, 10, 12 |
 | REQ-A08 | show (MOD-04) | `REQ-A08: ...` doctest (T-KEY) | Specified | spec v0.1 sec 6, 10, 12 |
-| REQ-A09 | router (MOD-05) | `REQ-A09: ...` doctest (T-UI) | Specified | spec v0.1 sec 6, 10, 12; app-ui 5.1 |
+| REQ-A09 | show / router / app (MOD-04/05) | `test_output_policy.cpp`, `AudienceSelfTests.cpp`, `UiSetupSelfTests.cpp` (T-UI) | In progress | Per-output overlay actions, persistence, snapshot/checkbox readback, rendered labels and reused-ID reload checks on `feat/app-contract`; see HANDOFF for actual integrated results. |
 | REQ-A10 | audio / dynamics (MOD-03) | `REQ-A10: ...` doctest (T-DSP) | Specified | spec v0.1 sec 6, 10, 12; app-ui 5.5 |
 | REQ-D01 | router (MOD-05) | `REQ-D01: ...` doctest (T-DISPLAY) | Specified | spec v0.1 sec 6, 8, 11; app-adapters 4.1; app-ui 5.2 |
 | REQ-D02 | app (shell/UI) (MOD-01) | `REQ-D02: ...` doctest (T-DISPLAY) | Specified | spec v0.1 sec 6, 8, 11; app-shell 3; app-adapters 4.2 |
-| REQ-D03 | router (MOD-05) | `REQ-D03: ...` doctest (T-DISPLAY) | Specified | spec v0.1 sec 6, 8, 11; app-ui 5.2 |
+| REQ-D03 | show / router / app (MOD-04/05) | `REQ-D03 IF-02: output selection rejects numeric overflow...`; router and Setup tests | In progress | Reject values outside OutputId before narrowing; expose Independent/Duplicate output controls; reject desktop layouts that cannot be routed. Physical routing qualification remains open. |
 | REQ-D04 | render (MOD-06) | `REQ-D04: ...` doctest (T-DISPLAY) | Specified | spec v0.1 sec 6, 8, 11; app-ui 2 |
 | REQ-D05 | router (MOD-05) | `REQ-D05: ...` doctest (T-UI) | In progress | `feat/release-formats`: local Linux `--selftest all` 63/63; camera privacy/loss, audience topology/overlap, wizard save/resume. Native camera/hardware qualification pending. |
 | REQ-D06 | router (MOD-05) | `REQ-D06: ...` doctest (T-FAULT) | In progress | `feat/release-formats`: local Linux `--selftest all` 63/63; camera privacy/loss, audience topology/overlap, wizard save/resume. Native camera/hardware qualification pending. |
@@ -54,7 +54,7 @@ Priorities are not repeated per row here; P0 requirements are: REQ-A02, REQ-A10,
 | REQ-S11 | camera (app) + render (MOD-08) | `REQ-S11: ...` doctest (T-FAULT) | In progress | `feat/release-formats`: local Linux `--selftest all` 63/63; camera privacy/loss, audience topology/overlap, wizard save/resume. Native camera/hardware qualification pending. |
 | REQ-S12 | show (MOD-04) | `REQ-S12: ...` doctest (T-SHOW) | Specified | spec v0.1 sec 11, 13, 17; app-ui 5.2 (Safety), 8 |
 | REQ-S13 | persist (MOD-13) | `REQ-S13: ...` doctest (T-DATA) | Specified | spec v0.1 sec 11, 13, 17; app-adapters 12 |
-| REQ-S14 | persist (MOD-13) | `REQ-S14: ...` doctest (T-SEC) | Specified | spec v0.1 sec 11, 13, 17; app-adapters 11, 12 |
+| REQ-S14 | persist / security (MOD-13/15) | Persistence input/bundle tests; archive ratio and total-overflow tests (T-SEC) | In progress | Malformed numbers, raw NUL, inconsistent bundle references/checksums and integer overflow regressions; 73 persistence and 29 security cases pass. Native filesystem hardening remains open (HANDOFF). |
 | REQ-S15 | media (MOD-07) | `REQ-S15: ...` doctest (T-LICENSE) | Specified | spec v0.1 sec 11, 13, 17; app-ui 3.3 |
 | REQ-S16 | app (shell/UI) (MOD-01) | `REQ-S16: ...` doctest (T-OFFLINE) | Specified | spec v0.1 sec 11, 13, 17; app-shell 9 (offline) |
 | REQ-M01 | midi (MOD-09) | `REQ-M01: ...` doctest (T-MIDI) | Specified | spec v0.1 sec 10, 14; app-adapters 5; app-ui 5.4 |
@@ -74,18 +74,18 @@ Priorities are not repeated per row here; P0 requirements are: REQ-A02, REQ-A10,
 | REQ-P05 | audio ingress (app + base) (MOD-02) | `REQ-P05: ...` doctest (T-RT) | Specified | spec v0.1 sec 7, 8; app-adapters 3.1, 8.4 |
 | REQ-R01 | record (MOD-11) | `REQ-R01: ...` doctest (T-REC) | Specified | spec v0.1 sec 12; app-adapters 8, 9 |
 | REQ-R02 | audio / dynamics (MOD-03) | `REQ-R02: ...` doctest (T-DSP) | Specified | spec v0.1 sec 12 |
-| REQ-R03 | record (MOD-11) | `REQ-R03: ...` doctest (T-SYNC) | Specified | spec v0.1 sec 12; app-adapters 3.2, 3.3 |
+| REQ-R03 | dynamics / app / record (MOD-03/11) | `analysis-timing: REQ-R03 ...`; dynamics delay metadata and sync tests (T-SYNC) | In progress | Processed tap compensates startup/dynamics delay and preserves raw feature time; full true-peak delay is reported. FFmpeg PTS integration, end flush, real-device 1 h drift/flash-click tests remain open. |
 | REQ-R04 | record (MOD-11) | `REQ-R04: ...` doctest (T-FAULT) | Specified | spec v0.1 sec 12; app-adapters 9 |
 | REQ-R05 | record (MOD-11) | `REQ-R05: ...` doctest (T-REC) | Specified | spec v0.1 sec 12; app-adapters 9 |
 | REQ-R06 | record (MOD-11) | `REQ-R06: ...` doctest (T-REC) | Specified | spec v0.1 sec 12; app-ui 5.5; app-adapters 9 |
 | REQ-B01 | broadcast (MOD-12) | `REQ-B01: ...` doctest (T-CAST) | Specified | spec v0.1 sec 15, 16; app-adapters 8 |
 | REQ-B02 | broadcast (MOD-12) | `REQ-B02: ...` doctest (T-SEC) | Specified | spec v0.1 sec 15, 16; app-ui 5.5 |
-| REQ-B03 | security (MOD-15) | `REQ-B03: ...` doctest (T-SEC) | Specified | spec v0.1 sec 15, 16; app-adapters 10, 13 |
+| REQ-B03 | security / broadcast / app (MOD-15/12) | Credential fields and split-read process diagnostics (T-SEC) | In progress | 29 security and 68 broadcast cases pass; bounded line framing covers both process-exit paths. P-10 FFmpeg arguments and arbitrary unlabelled secret text remain unresolved. |
 | REQ-B04 | broadcast (MOD-12) | `REQ-B04: ...` doctest (T-CAST) | Specified | spec v0.1 sec 15, 16; app-adapters 8.3 |
 | REQ-B05 | broadcast (MOD-12) | `REQ-B05: ...` doctest (T-CAST) | Specified | spec v0.1 sec 15, 16; app-adapters 8.3; app-ui 5.5 |
 | REQ-B06 | broadcast (MOD-12) | `REQ-B06: ...` doctest (T-OFFLINE) | Specified | spec v0.1 sec 15, 16; app-shell 9 |
 | REQ-B07 | broadcast (MOD-12) | `REQ-B07: ...` doctest (T-CAST) | Specified | spec v0.1 sec 15, 16; research-deferred (RTP) |
-| REQ-X01 | persist (MOD-13) | `REQ-X01: ...` doctest (T-DATA) | Specified | spec v0.1 sec 8, 16-19; app-adapters 11, 13 |
+| REQ-X01 | persist / show / app (MOD-13/04) | Save/read/restore failure injection; overlay state-blob round trip (T-DATA) | In progress | Unreadable/newer primaries and occupied restore copies preserved in serialized use; validated bundle import and legacy-size compatibility. Native temp creation, backup-rotation and cleanup gaps remain (HANDOFF). |
 | REQ-X02 | app (shell/UI) (MOD-01) | `REQ-X02: ...` doctest (T-UI) | Specified | spec v0.1 sec 8, 16-19; app-ui 6, 7, 8 |
 | REQ-X03 | media (MOD-07) | `REQ-X03: ...` doctest (T-FAULT) | Specified | spec v0.1 sec 8, 16-19; app-shell 8 |
 | REQ-X04 | security (MOD-15) | `REQ-X04: ...` doctest (T-SEC) | Specified | spec v0.1 sec 8, 16-19; app-adapters 6.1 |

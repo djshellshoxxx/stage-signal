@@ -183,6 +183,48 @@ TEST_CASE("REQ-X01: oversize files are refused before they are read") {
     CHECK(r.error().category == ErrorCategory::ResourceExhausted);
 }
 
+TEST_CASE("REQ-X01: save preserves a primary file too large to inspect") {
+    Env e;
+    auto show = fx::toJ(fx::sampleDoc("future show"));
+    show["schema"]["major"] = 2;
+    show["metadata"]["payload"] = std::string(model::Limits::kMaxJsonBytes, 'a');
+    const auto existing = makeEnvelope(show.dump(), "save", 1);
+    e.fs.put(kPath, existing);
+
+    const auto status = e.saveNamed("replacement");
+    REQUIRE_FALSE(status.ok());
+    CHECK(status.error().category == ErrorCategory::ResourceExhausted);
+    CHECK(e.fs.get(kPath) == existing);
+}
+
+TEST_CASE("REQ-X01: save protects newer raw JSON with BOM and whitespace") {
+    Env e;
+    auto show = fx::toJ(fx::sampleDoc("future show"));
+    const std::string prefix = "\xEF\xBB\xBF \n";
+    const auto current = prefix + show.dump();
+    e.fs.put(kPath, current);
+    CHECK(e.store.load().ok());
+    show["schema"]["major"] = 2;
+    const auto future = prefix + show.dump();
+    e.fs.put(kPath, future);
+    CHECK_FALSE(e.saveNamed("replacement").ok());
+    CHECK(e.fs.get(kPath) == future);
+    show["schema"]["major"] = UINT32_MAX;
+    const auto farFuture = makeEnvelope(show.dump(), "save", 1);
+    e.fs.put(kPath, farFuture);
+    CHECK_FALSE(e.saveNamed("replacement").ok());
+    CHECK(e.fs.get(kPath) == farFuture);
+
+    auto futureEnvelope = makeEnvelope(fx::toJ(fx::sampleDoc()).dump(), "save", 1);
+    futureEnvelope.replace(std::string("STAGESIGNAL-SAVE ").size(), 1, "2");
+    e.fs.put(kPath, futureEnvelope);
+    CHECK_FALSE(e.saveNamed("replacement").ok());
+    CHECK(e.fs.get(kPath) == futureEnvelope);
+    const auto loaded = e.store.load();
+    REQUIRE_FALSE(loaded.ok());
+    CHECK(loaded.error().category == ErrorCategory::SchemaUnsupported);
+}
+
 TEST_CASE("REQ-X01: a file written by a newer format is never overwritten or silently skipped") {
     Env e;
     auto j = fx::toJ(fx::sampleDoc("future"));

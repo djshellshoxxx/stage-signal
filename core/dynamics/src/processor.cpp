@@ -398,7 +398,7 @@ bool DynamicsProcessor::process(const float* in, float* out, std::uint32_t frame
         if (Engine* e = I.pending.exchange(nullptr, std::memory_order_acq_rel)) {
             I.retired.store(I.active, std::memory_order_release);
             I.active = e;
-            I.tele.delay.store(e->L, std::memory_order_relaxed);
+            I.tele.delay.store(e->info.processingDelaySamples, std::memory_order_relaxed);
             I.tele.inCh.store(e->inCh, std::memory_order_relaxed);
             I.tele.outCh.store(e->outCh, std::memory_order_relaxed);
             I.tele.rate.store(e->cfg.sampleRateHz, std::memory_order_relaxed);

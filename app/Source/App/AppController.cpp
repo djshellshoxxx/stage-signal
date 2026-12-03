@@ -132,8 +132,16 @@ void AppController::registerCommandHandler(AppCommandKind k, CommandHandler h) {
 
 // ---- show loading ----------------------------------------------------------------------------------------
 ss::Status AppController::loadShow(const ss::model::ShowDocument& doc) {
-    auto st = show_.loadDocument(doc);
-    if (!st.ok()) return st;
+    std::lock_guard<std::mutex> loadGuard(showLoadMutex_);
+    {
+        std::lock_guard<std::mutex> g(shell_->m);
+        auto nextRouter = shell_->router;
+        auto st = nextRouter.setOutputs(doc.outputs);
+        if (!st.ok()) return st;                       // do not stage a show the desktop router cannot represent
+        st = show_.loadDocument(doc);
+        if (!st.ok()) return st;
+        shell_->router = std::move(nextRouter);        // topology cannot change between the copy and commit
+    }
     auto table = std::make_shared<SceneTable>();
     for (const auto& sc : doc.scenes) table->scenes[sc.id] = sc;
     table->outputs = doc.outputs;
@@ -332,12 +340,14 @@ ss::ActionResult AppController::dispatch(const ss::Action& a) {
 }
 
 void AppController::showTick(ss::Ns now) {
+    std::lock_guard<std::mutex> loadGuard(showLoadMutex_);
     ss::FeatureSnapshot f;
     if (!analysis_.signalAlive(now) || !analysis_.features(f)) f = ss::FeatureSnapshot{};   // silent, never stale
     // Every onset since the last tick counts, even when the mailbox's edge latch was overwritten in between.
     if (analysis_.onsetsSince(onsetCursor_) > 0) f.onsetFired = true;
     show_.setAudioAvailable(analysis_.signalAlive(now));   // REQ-D09: the engine debounces; no blocks for 500 ms = unavailable
     auto snap = std::make_shared<ss::show::ShowSnapshot>(show_.tick(now, f));
+    shellPushAudiencePolicies(snap.get());
     if (recoveryPausePending_.load()) {                  // Recovery holds the show: repeat until the snapshot says paused
         if (snap->paused || !recovery_.load()) recoveryPausePending_.store(false);
         else { ss::Action p; p.actionId = ss::id(ss::ActionId::Pause); p.source = ss::ActionSource::System; show_.submit(p); }
@@ -377,6 +387,7 @@ void AppController::publishUi(ss::Ns now) {
             ov.id = o.id; ov.label = o.label; ov.kind = o.kind; ov.width = o.width; ov.height = o.height;
             ov.framesRendered = rs.framesRendered; ov.framesDropped = rs.framesDropped;
             ov.blackout = s->show.visualBlackout || ui_.inbox().latch().anyVisual();
+            if (const auto* state = s->show.output(o.id)) ov.showBpmKey = state->showBpmKey;
             s->outputs.push_back(std::move(ov));
         }
     }

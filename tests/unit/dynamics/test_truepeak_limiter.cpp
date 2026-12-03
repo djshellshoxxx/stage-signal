@@ -154,6 +154,17 @@ TEST_CASE("REQ-R02: the true-peak limiter adds the detector latency and reports 
     CHECK_FALSE(DynamicsConfig{}.truePeakLimiter);                                      // opt-in: existing sessions are unchanged
 }
 
+TEST_CASE("REQ-R03: active true-peak delay includes the detector latency") {
+    Rig rig(neutral(), tpConfig());
+    const float input[2] = {};
+    float output[2] = {};
+    REQUIRE(rig.proc.process(input, output, 1));
+    CHECK(rig.proc.activeInfo().processingDelaySamples == rig.info.processingDelaySamples);
+    CHECK(rig.proc.telemetry().processingDelaySamples == rig.info.processingDelaySamples);
+    const auto delayField = "\"processingDelaySamples\":" + std::to_string(rig.info.processingDelaySamples) + ",";
+    CHECK(rig.proc.metadataJson().find(delayField) != std::string::npos);
+}
+
 TEST_CASE("REQ-R02: bypass keeps the dry path equally delayed with the true-peak limiter on") {
     DynamicsParams p = neutral(); p.bypass = true;
     Rig rig(p, tpConfig());

@@ -27,6 +27,7 @@ namespace {
 constexpr std::size_t kMaxErrors = 10;
 constexpr std::size_t kMaxLog = 500;
 constexpr std::size_t kMaxStderrTail = 8192;
+constexpr std::size_t kMaxStderrLine = 16384;
 Error denied(std::string d) { return makeError(ErrorCategory::PermissionDenied, std::move(d), Recoverability::OperatorAction); }
 Error invalid(std::string d) { return makeError(ErrorCategory::InvalidArgument, std::move(d), Recoverability::OperatorAction); }
 }  // namespace
@@ -119,9 +120,17 @@ Status BroadcastSession::spawn() {
     proc_ = factory_.create();
     Status st = proc_->start(argv.value());
     wipe(argv.value());
-    if (!st.ok()) { proc_.reset(); return st; }
+    if (!st.ok()) {
+        proc_.reset();
+        auto error = makeError(st.error().category, "The encoder process could not start. Check the program path and permissions.",
+                               st.error().recoverability);
+        error.revision = st.error().revision;
+        return error;
+    }
     parser_ = ProgressParser{};
     stderrTail_.clear();
+    pendingStderrLine_.clear();
+    discardStderrLine_ = false;
     lastTotal_ = 0; growthSamples_ = 0; dropsCur_ = 0; lastSampleAt_ = -1; lastGrowthAt_ = clock_.nowMonotonic(); bitrate_ = 0;
     connection_ = "Connecting to " + settings_.host;
     setState(State::Connecting, "process started");
@@ -145,6 +154,8 @@ void BroadcastSession::scheduleReconnect() {
 }
 
 void BroadcastSession::handleFailure(const Failure& f) {
+    pendingStderrLine_.clear();
+    discardStderrLine_ = false;
     if (proc_) { if (proc_->running()) proc_->kill(); proc_.reset(); }
     dropsBase_ += dropsCur_; dropsCur_ = 0;
     bytesBase_ += lastTotal_; lastTotal_ = 0;
@@ -195,11 +206,10 @@ void BroadcastSession::pollProcess() {
             setState(State::Live, "outbound media confirmed");
         }
     }
-    stderrTail_ += proc_->readStderr();
-    if (stderrTail_.size() > kMaxStderrTail) stderrTail_.erase(0, stderrTail_.size() - kMaxStderrTail);
+    appendStderr(proc_->readStderr());
 
     if (!proc_->running()) {
-        stderrTail_ += proc_->readStderr();
+        appendStderr(proc_->readStderr(), true);
         Failure f = classifyExit(proc_->exitCode(), stderrTail_);
         if (f.kind == FailureKind::None) f = Failure{FailureKind::ConnectionLost, "The encoder ended unexpectedly."};
         handleFailure(f);
@@ -212,6 +222,36 @@ void BroadcastSession::pollProcess() {
         if (now - lastGrowthAt_ > cfg_.stallTimeout) { handleFailure(Failure{FailureKind::Stalled, "No data reached the server for several seconds."}); return; }
         if (liveSince_ >= 0 && now - liveSince_ >= cfg_.stableAfter && outageStart_ >= 0) { outageStart_ = -1; attempt_ = 0; note("connection stable; outage cleared"); }
     }
+}
+
+void BroadcastSession::appendStderr(const std::string& text, bool atExit) {
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const auto delimiter = text.find_first_of("\r\n", pos);
+        const auto end = delimiter == std::string::npos ? text.size() : delimiter;
+        const auto count = end - pos;
+        if (!discardStderrLine_) {
+            if (count > kMaxStderrLine - pendingStderrLine_.size()) {
+                pendingStderrLine_.clear();
+                discardStderrLine_ = true;
+            } else {
+                pendingStderrLine_.append(text, pos, count);
+            }
+        }
+        if (delimiter == std::string::npos) break;
+        finishStderrLine();
+        pos = delimiter + 1;
+    }
+    if (atExit) finishStderrLine();
+}
+
+void BroadcastSession::finishStderrLine() {
+    if (!discardStderrLine_ && pendingStderrLine_.empty()) return;
+    stderrTail_ += discardStderrLine_ ? "[oversized encoder diagnostic omitted]" : redactText(pendingStderrLine_);
+    stderrTail_ += '\n';
+    if (stderrTail_.size() > kMaxStderrTail) stderrTail_.erase(0, stderrTail_.size() - kMaxStderrTail);
+    pendingStderrLine_.clear();
+    discardStderrLine_ = false;
 }
 
 void BroadcastSession::tick() {
@@ -251,7 +291,8 @@ void BroadcastSession::onReconnectTimer(std::uint64_t generation) {
 
 void BroadcastSession::onProcessExited(std::uint64_t generation, int exitCode, const std::string& stderrText) {
     if (generation != gen_ || (state_ != State::Connecting && state_ != State::Live)) { note("ignored stale process exit"); return; }
-    Failure f = classifyExit(exitCode, stderrTail_ + stderrText);
+    appendStderr(stderrText, true);
+    Failure f = classifyExit(exitCode, stderrTail_);
     if (f.kind == FailureKind::None) f = Failure{FailureKind::ConnectionLost, "The encoder ended unexpectedly."};
     handleFailure(f);
 }
@@ -271,6 +312,8 @@ void BroadcastSession::stop() {
 }
 
 void BroadcastSession::finishStop() {
+    pendingStderrLine_.clear();
+    discardStderrLine_ = false;
     proc_.reset();
     feed_.setActive(false);
     outageStart_ = -1; attempt_ = 0; liveSince_ = -1;
@@ -296,8 +339,8 @@ BroadcastStatus BroadcastSession::status() const {
     s.errors.assign(errors_.begin(), errors_.end());
     s.secrets.level = SecretHandling::Partial;
     s.secrets.note =
-        "Stream key and SRT passphrase are kept only as references, resolved when ffmpeg starts, and never written to settings "
-        "exports, logs or this status. PARTIAL: ffmpeg receives them on its command line, where other processes of the same user "
+        "Settings store references and exports omit the resolved values. Diagnostic redaction recognizes common credential formats. "
+        "PARTIAL: ffmpeg receives them on its command line, where other processes of the same user "
         "and administrators can read them while the stream runs. Run the show machine under a dedicated OS account; this "
         "limitation is not solved by the application.";
     return s;

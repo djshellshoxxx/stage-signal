@@ -624,6 +624,7 @@ void AppController::shellRegisterCommands() {
         if (cfg_.secondary) return reject(kLightingNoteSecondary);
         auto ip = ss::lighting::parseIpv4(c.text);
         if (!ip.ok()) return reject("That is not a valid IPv4 address.");
+        std::lock_guard<std::mutex> loadGuard(showLoadMutex_);
         ss::model::ShowDocument doc;
         {
             std::lock_guard<std::mutex> g(shell_->m);
@@ -639,6 +640,7 @@ void AppController::shellRegisterCommands() {
     });
     registerCommandHandler(AppCommandKind::SetLightingBroadcast, [this, reject](const AppCommand& c) {
         if (cfg_.secondary) return reject(kLightingNoteSecondary);
+        std::lock_guard<std::mutex> loadGuard(showLoadMutex_);
         ss::model::ShowDocument doc;
         {
             std::lock_guard<std::mutex> g(shell_->m);
@@ -788,13 +790,7 @@ void AppController::shellRegisterCommands() {
     registerActionHandler(ss::ActionId::ToggleOverlayBpmKey, [this](const ss::Action& a) {
         ss::ActionResult r;
         if (cfg_.secondary) { r.reason = kLightingNoteSecondary; return r; }
-        shellPushAudiencePolicies();                                    // makes sure the router knows the show's outputs
-        ss::Status st = ss::okStatus();
-        { std::lock_guard<std::mutex> g(shell_->m); st = shell_->router.setBpmKeyVisible(a.target, a.value >= 0.5); }
-        if (!st.ok()) { r.reason = st.error().detail; return r; }
-        shellPushAudiencePolicies();
-        r.accepted = true;
-        return r;
+        return show_.submit(a);                                         // persistence and trigger semantics belong to the show
     });
     registerCommandHandler(AppCommandKind::ImportMedia, [this, reject](const AppCommand& c) {
         if (cfg_.secondary) return reject(kLightingNoteSecondary);
@@ -1166,12 +1162,16 @@ void AppController::controlAdapt(ss::Ns now) {
     { std::lock_guard<std::mutex> g(sh.m); staged.swap(sh.staged); }
     if (staged) {
         lighting_.disarm(); midi_.disableOutput();             // restored state never arms anything (APP-SH-09)
-        if (loadShow(staged->doc).ok()) {
+        const auto loaded = loadShow(staged->doc);
+        if (loaded.ok()) {
             std::lock_guard<std::mutex> g(sh.m);
             for (const auto& kv : staged->prefs) sh.prefs.set(kv.first, kv.second);
             sh.savedHash.clear();
             sh.dirty = sh.session != nullptr;
             sh.fileError.clear();
+        } else {
+            std::lock_guard<std::mutex> g(sh.m);
+            sh.fileError = "The saved plugin state could not be used: " + loaded.error().detail;
         }
     }
     // Performance adaptation (1 Hz): the pressure comes from the render deadline counters and process CPU.
@@ -1194,18 +1194,28 @@ void AppController::controlAdapt(ss::Ns now) {
 }
 
 // Router policy (text, BPM/key, branding, diagnostics) per visual output -> render host. Any thread.
-void AppController::shellPushAudiencePolicies() {
+void AppController::shellPushAudiencePolicies(const ss::show::ShowSnapshot* snapshot) {
     auto& sh = *shell_;
     std::vector<OutputPolicyEntry> entries;
     {
         std::lock_guard<std::mutex> g(sh.m);
-        if (!sh.doc.outputs.empty() && sh.router.routes().size() <= 2) sh.router.setOutputs(sh.doc.outputs);   // first population only
+        if (snapshot) {
+            bool changed = false;
+            for (auto& output : sh.doc.outputs) {
+                const auto* state = snapshot->output(output.id);
+                if (!state || output.showBpmKey == state->showBpmKey) continue;
+                output.showBpmKey = state->showBpmKey;
+                sh.router.setBpmKeyVisible(output.id, state->showBpmKey);
+                changed = true;
+            }
+            if (!changed) return;
+        }
         for (const auto& r : sh.router.routes()) {
             if (r.isControls || r.isMirror) continue;
             entries.push_back({r.route.logicalId, ss::compose::policyFromRoute(r.route)});
         }
+        render_.setPolicies(std::move(entries));       // publish in the same order as router state changes
     }
-    render_.setPolicies(std::move(entries));
 }
 
 // Message thread, from UiModel::poll(): feeds the display router (the display provider is a UI-thread adapter).
@@ -1216,12 +1226,6 @@ void AppController::shellMessageTick() {
     sh.nextTopology = now + ss::kNsPerSec;
     auto topo = adapters_.displays->topology();
     std::lock_guard<std::mutex> g(sh.m);
-    if (!sh.doc.outputs.empty()) {
-        static std::uint64_t outputsVersion = 0;               // setOutputs resets assignments, so only on a changed show
-        if (sh.router.routes().size() <= 2) { sh.router.setOutputs(sh.doc.outputs); ++outputsVersion; }
-        const std::string roles = sh.prefs.get("display.roles");
-        (void) roles;                                          // stored by Setup through SetPref; applied by the audience window code
-    }
     sh.router.setTopology(topo);
 }
 
@@ -1248,6 +1252,13 @@ ss::Status AppController::setStateBlob(const void* data, std::size_t size) {
         const std::string msg = "This host kept only a reference to the show \"" + r.value().showName + "\". Open the .stagesignal file again.";
         { std::lock_guard<std::mutex> g(shell_->m); shell_->fileError = msg; }
         return ss::makeError(ss::ErrorCategory::UnsupportedCapability, msg);
+    }
+    ss::router::DisplayRouter validator;
+    const auto routes = validator.setOutputs(r.value().doc.outputs);
+    if (!routes.ok()) {
+        std::lock_guard<std::mutex> g(shell_->m);
+        shell_->fileError = "The saved plugin state could not be used: " + routes.error().detail;
+        return routes;
     }
     auto content = std::make_shared<StateBlobContent>(std::move(r.value()));
     std::lock_guard<std::mutex> g(shell_->m);

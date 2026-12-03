@@ -1,5 +1,8 @@
 # Gap audit: spec vs code
 
+> Historical audit from October 2026. Later integration and hardening supersede several findings below. Read
+> `docs/HANDOFF.md` and current source before assigning work; this document is not the current task ledger.
+
 Audit date 28 Oct 2026. Branch `claude/gap-audit`, based on PR #15 head `d4aaab297a7366317074441040517835038082bc` (`claude/wonderful-franklin-kwdd6l`, which sits directly on `main` `62db701`).
 Sources of truth: `StageSignal-Specification-v0.1.md`, `docs/spec-addendum-v0.2.md`, `docs/specs/*.md`. Earlier handoffs were treated as history.
 

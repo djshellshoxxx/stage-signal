@@ -130,6 +130,56 @@ TEST_CASE("REQ-X01: crash recovery proposes a disarmed restored copy and never a
     CHECK_FALSE(next.detectRecovery().value().has_value());
 }
 
+TEST_CASE("REQ-X01: restore preserves a copy path occupied after the proposal") {
+    Env e;
+    REQUIRE(e.session.store().writeRecovery(fx::sampleDoc("recovered")).ok());
+    const auto proposal = e.session.detectRecovery();
+    REQUIRE(proposal.ok());
+    REQUIRE(proposal.value().has_value());
+    auto forged = *proposal.value();
+    forged.restoredCopyPath = kPath;
+    CHECK_FALSE(e.session.acceptRestore(forged).ok());
+    CHECK_FALSE(e.fs.exists(kPath));
+    const auto path = proposal.value()->restoredCopyPath;
+    const auto existing = makeEnvelope(showToJson(fx::sampleDoc("existing copy")).value(), "save", 1);
+    e.fs.put(path, existing);
+
+    CHECK_FALSE(e.session.acceptRestore(*proposal.value()).ok());
+    CHECK(e.fs.get(path) == existing);
+    REQUIRE(e.fs.exists(e.session.store().recoveryPath()));
+    const auto retry = e.session.detectRecovery();
+    REQUIRE(retry.ok());
+    REQUIRE(retry.value().has_value());
+    CHECK(retry.value()->restoredCopyPath != path);
+    REQUIRE(e.session.acceptRestore(*retry.value()).ok());
+    CHECK(e.fs.get(path) == existing);
+}
+
+TEST_CASE("REQ-X01: invalid autosave extras leave the previous recovery intact") {
+    Env e;
+    auto& store = e.session.store();
+    REQUIRE(store.writeRecovery(fx::sampleDoc("recoverable")).ok());
+    const auto previous = e.fs.get(store.recoveryPath());
+    JsonWriteOptions options;
+    options.extras.metadataJson = R"({"nested":{"exec":"ignored"}})";
+    CHECK_FALSE(store.writeRecovery(fx::sampleDoc("invalid"), options).ok());
+    CHECK(e.fs.get(store.recoveryPath()) == previous);
+}
+
+TEST_CASE("REQ-X01: recovery only accepts valid autosave envelopes") {
+    Env e;
+    REQUIRE(e.session.open().ok());
+    const auto body = showToJson(fx::sampleDoc()).value();
+    const auto path = e.session.store().recoveryPath();
+    e.fs.put(path, makeEnvelope(body, "save", 1));
+    CHECK_FALSE(e.session.detectRecovery().value().has_value());
+
+    auto malformed = makeEnvelope(body, "autosave", 1);
+    malformed.replace(malformed.find("saved=1"), 7, "saved=1oops");
+    e.fs.put(path, malformed);
+    CHECK_FALSE(e.session.detectRecovery().value().has_value());
+}
+
 TEST_CASE("REQ-X01: discarding a recovery proposal removes the autosave") {
     Env e;
     REQUIRE(e.session.open().ok());

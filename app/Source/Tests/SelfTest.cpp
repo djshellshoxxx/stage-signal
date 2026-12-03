@@ -20,12 +20,14 @@ void registerClipDecoderSelfTests(SelfTestRegistry& r);
 void registerBenchmarkSelfTests(SelfTestRegistry& r);
 void registerCameraSelfTests(SelfTestRegistry& r);
 void registerAudienceSelfTests(SelfTestRegistry& r);
+void registerAnalysisTimingSelfTests(SelfTestRegistry& r);
 
 int runSelfTests(const std::string& selector) {
     SelfTestRegistry reg;
     registerShellSelfTests(reg);
     registerCameraSelfTests(reg);
     registerAudienceSelfTests(reg);
+    registerAnalysisTimingSelfTests(reg);
     registerBenchmarkSelfTests(reg);
     registerClipDecoderSelfTests(reg);
     registerReadinessSelfTests(reg);

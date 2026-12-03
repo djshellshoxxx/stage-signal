@@ -584,6 +584,95 @@ TEST_CASE("REQ-B03 ffmpeg errors that echo the output URL are redacted in status
     CHECK(st.connection.find("SECRETKEY") == std::string::npos);
 }
 
+TEST_CASE("REQ-B03 broadcast diagnostics redact authorization credentials") {
+    const std::string output = "authentication failed. Authorization: Basic c3ludGhldGljOnRlc3Q=\n";
+    const std::string expected = "authentication failed. Authorization: <redacted>";
+    const auto failure = classifyStderr(output);
+    CHECK(failure.kind == FailureKind::Auth);
+    CHECK(failure.message == expected);
+
+    Rig r;
+    REQUIRE(r.startNow().ok());
+    r.crash(output);
+    const auto status = r.session.status();
+    REQUIRE_FALSE(status.errors.empty());
+    CHECK(status.errors.front().kind == FailureKind::Auth);
+    CHECK(status.errors.front().message == expected);
+    CHECK(anyContains(r.session.log(), expected));
+    CHECK_FALSE(anyContains(r.session.log(), "c3ludGhldGljOnRlc3Q="));
+}
+
+TEST_CASE("REQ-B03 session redacts a complete stderr line before capping its tail") {
+    Rig r;
+    REQUIRE(r.startNow().ok());
+    // A raw tail cut would remove the failure wording and part of the field name.
+    const std::string syntheticCredential(8192 - 15, 'A');
+    r.crash("authentication failed. Authorization: Basic " + syntheticCredential + "\n");
+    const auto status = r.session.status();
+    REQUIRE_FALSE(status.errors.empty());
+    CHECK(status.errors.front().kind == FailureKind::Auth);
+    CHECK(status.errors.front().message == "authentication failed. Authorization: <redacted>");
+    CHECK_FALSE(anyContains(r.session.log(), "AAAAAAAA"));
+}
+
+TEST_CASE("REQ-B03: stderr credentials have identical diagnostics across process read boundaries") {
+    const std::string lines[] = {
+        "authentication failed for rtmps://host/live/example-stream-key",
+        "authentication failed with Bearer example-token-12345",
+        "authentication failed. Proxy-Authorization: Digest realm=demo, response=sample",
+    };
+    for (const auto& line : lines) {
+        const auto expected = classifyStderr(line);
+        for (std::size_t split = 0; split <= line.size(); ++split) {
+            CAPTURE(split);
+            for (bool callback : {false, true}) {
+                Rig r;
+                REQUIRE(r.startNow().ok());
+                r.proc().stderrOut = line.substr(0, split);
+                r.session.tick();
+                if (callback) r.session.onProcessExited(r.session.status().generation, 1, line.substr(split));
+                else r.crash(line.substr(split));
+                const auto status = r.session.status();
+                REQUIRE_FALSE(status.errors.empty());
+                CHECK(status.errors.front().kind == FailureKind::Auth);
+                CHECK(status.errors.front().message == expected.message);
+                CHECK(status.connection.find(expected.message) != std::string::npos);
+                CHECK(anyContains(r.session.log(), expected.message));
+            }
+        }
+    }
+}
+
+TEST_CASE("REQ-B03: an oversized stderr line is discarded up to its ending or exit") {
+    for (bool newline : {false, true}) {
+        Rig r;
+        REQUIRE(r.startNow().ok());
+        r.proc().stderrOut = "Authorization:" + std::string(32768, ' ');
+        r.session.tick();
+        r.crash("samplecredential failed" + std::string(newline ? "\r\nauthentication failed" : ""));
+        const auto s = r.session.status();
+        REQUIRE_FALSE(s.errors.empty());
+        CHECK(s.errors.front().message == (newline ? "authentication failed" : "ffmpeg exited with code 1"));
+        CHECK_FALSE(anyContains(r.session.log(), "samplecredential"));
+        CHECK(s.connection.find("samplecredential") == std::string::npos);
+    }
+}
+
+TEST_CASE("REQ-B03: an adapter start failure cannot publish the materialized argument string") {
+    Rig r;
+    r.procs.nextFailsToStart = true;
+    r.procs.startError = std::string("failed to start the encoder with argument ") + kKey;
+    const auto result = r.startNow();
+    REQUIRE_FALSE(result.ok());
+    CHECK(result.error().category == ErrorCategory::TransportFailure);
+    CHECK(result.error().detail.find(kKey) == std::string::npos);
+    const auto s = r.session.status();
+    REQUIRE_FALSE(s.errors.empty());
+    CHECK(s.errors.front().message.find(kKey) == std::string::npos);
+    CHECK(s.connection.find(kKey) == std::string::npos);
+    CHECK_FALSE(anyContains(r.session.log(), kKey));
+}
+
 TEST_CASE("REQ-B03 the process receives the resolved key; log and status never do") {
     Rig r;
     REQUIRE(r.startNow().ok());

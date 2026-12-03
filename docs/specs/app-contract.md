@@ -1,5 +1,9 @@
 # app-contract: the interfaces and file ownership that let the JUCE app layer be built in parallel
 
+> Historical contract snapshot (20 October 2026), retained for interface and ownership rationale. Its STUB/EMPTY statements
+> describe that commit, not today's application. Real adapters, UI panels, media/record/broadcast workers and shell wiring now
+> exist under `app/Source`. Use `docs/HANDOFF.md`, `docs/KNOWN_LIMITATIONS.md`, current source and CI for completion evidence.
+
 Status: contract commit, 20 Oct 2026. Layer: `app/Source`. Baseline: `app-shell.md`, `app-adapters.md`, `app-ui.md`, `docs/ARCHITECTURE.md`, `docs/WORKER_RULES.md`. Everything marked **STUB** below compiles and runs but does not do the real job yet. Nothing here was run on real hardware; the proof is a headless run with fake adapters.
 
 ## 1. What exists after this commit

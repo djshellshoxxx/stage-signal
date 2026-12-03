@@ -198,6 +198,24 @@ TEST_CASE("REQ-B03: settings reject plain secrets, bad references and URLs") {
     CHECK_FALSE(settingsFromJson(std::string(2u << 20, ' ')).ok());
 }
 
+TEST_CASE("REQ-B03: malformed settings versions and format tags return errors") {
+    for (const auto& version : {json(4294967297ull), json(-4294967295ll), json(1.5), json(true)}) {
+        const json settings{{"format", "stagesignal-settings"}, {"schema", version}};
+        INFO(settings.dump());
+        CHECK_FALSE(settingsFromJson(settings.dump()).ok());
+    }
+    CHECK_FALSE(settingsFromJson(R"({"format":1,"schema":1})").ok());
+}
+
+TEST_CASE("REQ-B03: a literal NUL cannot terminate settings JSON early") {
+    const auto settings = settingsToJson(LocalSettings{});
+    REQUIRE(settings.ok());
+    auto text = settings.value();
+    text.push_back('\0');
+    text += "{}";
+    CHECK_FALSE(settingsFromJson(text).ok());
+}
+
 TEST_CASE("REQ-X01: missing settings file yields defaults; settings are saved atomically") {
     MemFileSystem fs; fs.createDirs("/cfg");
     auto r = loadSettings(fs, "/cfg/none.json");

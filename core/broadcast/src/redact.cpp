@@ -1,5 +1,6 @@
 #include "ss/broadcast/redact.hpp"
 #include <cctype>
+#include "ss/security/redact.hpp"
 
 namespace ss::broadcast {
 
@@ -46,7 +47,7 @@ std::string redactText(const std::string& text, const std::vector<std::string>& 
         std::size_t p = 0;
         while ((p = out.find(sec, p)) != std::string::npos) { out.replace(p, sec.size(), "***"); p += 3; }
     }
-    return out;
+    return security::redactText(out);
 }
 
 void wipe(std::vector<std::string>& values) {

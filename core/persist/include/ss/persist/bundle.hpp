@@ -42,7 +42,7 @@ struct BundleMember {
     MemberKind kind = MemberKind::Media;
     std::uint64_t size = 0;
     std::string sha256;
-    std::uint32_t mediaId = 0;             // first MediaRef using this content (Media)
+    std::uint32_t mediaId = 0;             // first included MediaRef with known size, or first included reference
     std::string content;                   // inline for Manifest and Show; empty for Media (app streams the library file)
 };
 

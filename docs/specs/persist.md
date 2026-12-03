@@ -10,10 +10,14 @@ Namespace `ss::persist`; depends on base, model, security. JSON via `third_party
   64-bit seeds are decimal strings. Enums are strings (`"neonGrid"`), never numbers. Optional `metadata` object and `migrations` array
   ride in `ShowExtras` (the model has no field for them).
 - Save file (`store.hpp`): one header line `STAGESIGNAL-SAVE 1 kind=save|autosave saved=<unix ms> bytes=<n> sha256=<hex>` then the show JSON.
-  Torn or flipped files fail the length/checksum test. Raw JSON (no header) is accepted on load only.
+  Torn or flipped files fail the length/checksum test. Raw JSON (no header) is accepted on load, including a leading UTF-8 BOM or JSON whitespace.
 - Sidecars next to `<path>`: `.bak1 .bak2 .bak3` (previous valid saves), `.recovery` (autosave), `.session` (open lock), `.tmp`,
   `.premigrate-v<N>`, `.restored[-n]`.
 - Bundle (`bundle.hpp`): `manifest.json`, `show.json`, `media/<sha256>.<ext>` (ext in png jpg jpeg bmp gif mp4 mkv).
+  Import checks manifest integer fields, unique member paths, kinds and hashes. The show and its media references are checked against the manifest.
+  Bundle export and import limit each media member to 1 GiB and the manifest to 1 MiB.
+  A zero media size means the size is unspecified. If several references share a bundle member, export uses the first reference with a
+  known size when available and rejects conflicting known sizes.
 - Local settings (`settings.hpp`): `stagesignal-settings` v1 with device hints, recording folder, last show path and secret references only.
 
 ## Validation (before any state is produced)
@@ -22,15 +26,18 @@ Input size over 8 MiB is refused before parsing; nesting over 64 refused before 
 Semantic checks: unique ids, every cue/scene/media/text/profile/output reference resolves, enum ranges, finite numbers and ranges,
 text messages valid UTF-8 and at most 4,096 code points (`ss::utf8`), names at most 256 bytes, patch fits a 512-slot universe,
 lighting destination is IPv4, media paths are canonical relative paths (never URLs; empty = not included), sha256 is 64 lowercase hex,
-MIDI action ids must exist in the action registry. Schema: newer major -> `SchemaUnsupported`; newer minor -> loads, unsupported
-fields reported by name only; older major -> needs a registered migration. Unknown executable behaviour is rejected: keys such as
+MIDI action ids must exist in the action registry. A newer major returns `SchemaUnsupported`. A newer minor loads and reports unsupported
+fields by name. An older major needs a registered migration. Integer fields are checked for type and range before conversion.
+Literal NUL bytes are rejected in JSON input before parsing.
+Unknown executable behaviour is rejected, including keys such as
 `script`, `exec`, `command`, `plugin`, `url`, `macro`, `eval` anywhere (also inside `metadata`), unknown scene kinds, transitions,
 tiers or action ids. Other unknown keys are ignored with a warning. `metadata` is preserved verbatim (object, <= 64 KiB, depth <= 12).
 
 ## Atomic save (REQ-X01)
-`ShowStore::save`: serialise+validate (nothing touched on failure) -> remove stale temps -> refuse to overwrite a newer-format file
--> write `<path>.tmp` flushed -> read back, verify checksum, re-validate -> rotate backups (only a *valid* previous file is rotated)
--> rename tmp over path (the commit point) -> drop `.recovery`. A failure anywhere leaves the previous file untouched and returns the error.
+`ShowStore::save` serialises and validates before changing any files. It refuses to overwrite a newer schema or envelope version, or an
+existing file that exceeds the inspection limits or cannot be read. It removes stale temps, writes and flushes `<path>.tmp`, reads it back,
+verifies the checksum and revalidates it before rotating backups (only a *valid* previous file is rotated)
+and committing via an atomic rename. After the commit it removes `.recovery`. Failures before the commit preserve the previous file.
 `load`: primary, else newest valid backup with an operator note; a newer-format primary is reported, never skipped.
 Crash-at-write coverage: every mutating filesystem op of a rotating save is crashed with torn fractions 0, 0.4, 0.99 (and DiskFull for
 every op); afterwards `load` returns the old or the new version and the next save works. The fake can drop unflushed data on crash, which
@@ -42,14 +49,15 @@ tick writes only `.recovery`. Failure keeps the document dirty, keeps the previo
 another window. `ShowSession::saveNow` failure keeps `dirty()`, keeps the old file, exposes `lastError()`.
 `detectRecovery` offers a proposal only for a valid, checksummed `.recovery` that is newer than the saved file or follows an unclean exit
 (`.session` left behind). `RestoreProposal` carries `startDisarmed=true`, `lightingArmed/broadcastLive/recordingActive=false`.
-`acceptRestore` writes an explicit copy `<path>.restored[-n]` (never over the original), then drops recovery and lock.
+`acceptRestore` writes an explicit copy `<path>.restored[-n]` (never over the original), then drops recovery and lock. If the proposed copy path becomes occupied,
+recovery remains available to propose another copy.
 
 ## Migration (`migration.hpp`)
 `MigrationRegistry` of pure JSON-text -> JSON-text steps. `planMigration` -> `applyMigration`: backup of the exact original bytes first
 (flushed, never overwriting an earlier backup), then in-memory steps, schema check after every step, final validation. Load never rewrites
 the source; the migrated document is saved only by an explicit save (which keeps the old file as backup 1). Newer files are never migrated.
 
-## Tests (tests/unit/persist, 58 cases, about 1 s)
+## Tests (tests/unit/persist, 73 cases)
 REQ-S13 round trip/determinism/metadata/limits/limits boundary (10,000 ok, 10,001 rejected)/portable export/bundle plan and relocation;
 REQ-S14 hostile JSON (size, depth, types, executable keys, dangling refs, URL media paths, bad bundles, tampered manifest, zip-bomb headers);
 REQ-X01 crash sweep, disk-full sweep, backups, fallback, newer-format guard, autosave cadence, recovery, migration with fake legacy schema,

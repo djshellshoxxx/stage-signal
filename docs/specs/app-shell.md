@@ -286,6 +286,18 @@ draws only what the policy allows, and never draws an Unknown tempo or key as a 
 (`RenderHost::publishText`, newest wins, `seq` increases) holding a `compose::TextItem`; each output applies a request at most once, only
 when `target` is kAllOutputs or its id, into its own `TextLayer` (placement, size, duration, fade, one bounded scroll pass). `MediaWorker::setTextBanner`
 rasterises on the calling thread; `clearTextBanner` and `TextClear` clear every output. Options come from prefs `text.duration` (0 = hold),
-`text.fade`, `text.scroll`, `text.y`, `text.size`; out-of-range values fall back to defaults. Not done: UI controls for those options, saving the
-BPM/key toggle in the show file, and a BPM/key toggle state shown in the Setup tab (it always draws "off").
-Tests: `Tests/AudienceSelfTests.cpp` (RenderHost with a fake clock, no threads).
+`text.fade`, `text.scroll`, `text.y`, `text.size`; out-of-range values fall back to defaults. Duration, fade and scroll have UI controls;
+placement and size remain preference-only.
+
+The BPM/key toggle is a show-engine action with normal target, trigger and revision validation. Each logical output's saved
+`OutputDef::showBpmKey` value reaches `ShowSnapshot`, the Setup row and its compositor policy, including independent flags on duplicate
+outputs. The controller publishes changed policies after a show tick. Loading a new show always replaces the output policies, even when
+the logical IDs are reused. A mutex serializes show loads and CONTROL ticks; it also covers lighting reconfiguration that copies the
+current document. The render loop consumes staged state asynchronously.
+
+Direct show loads and plugin state reject layouts that the desktop router cannot represent (reserved IDs, chained duplicates, or
+excessive output count) before replacing the active show. Plugin-state rejection is reported in `ShowFileView::error`.
+
+Tests: `Tests/AudienceSelfTests.cpp` covers compositor policy with a fake clock, then real controller threads with fake devices for
+targeted edits, state-blob persistence, restored UI/readback and rendered labels, reused output IDs, and rejected loads preserving the
+active show. `ui-setup: overlay follows output snapshot` checks checkbox readback and one targeted action per click.

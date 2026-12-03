@@ -31,7 +31,7 @@ struct EnvelopeInfo {
 };
 
 std::string makeEnvelope(const std::string& jsonText, const std::string& kind, std::int64_t savedWallUnixMs);
-// Verifies length and checksum. Raw JSON (first byte '{') passes with hasEnvelope=false.
+// Verifies length and checksum. Raw JSON objects pass with hasEnvelope=false.
 Result<std::string> openEnvelope(const std::string& fileBytes, EnvelopeInfo* info = nullptr);
 
 // Write `content` to `path` via `<path>.tmp`: flush, read back and compare checksum, then rename over `path`.

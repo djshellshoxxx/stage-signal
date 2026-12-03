@@ -22,7 +22,7 @@ record (MOD-11 session logic), broadcast (MOD-12 session logic), doctor (Show Do
 The root `CMakeLists.txt` auto-discovers `core/*/CMakeLists.txt` and `tests/unit/*/CMakeLists.txt`.
 **Never edit root CMake, `core/base`, or another module's files** (open an issue note in your PR instead).
 Every module may depend on `base` (shared IF types, `ActionId` registry, Result, queues, clocks, Rng) and `model`
-(pure show-document data). Further allowed edges: `show -> audio`; `record -> dynamics`; `broadcast -> security`;
+(pure show-document data). Further allowed edges: `show -> audio`; `record -> dynamics`; `broadcast -> security, record`;
 `doctor -> perf,router,record,lighting`; `palette -> show`; `persist -> security`; `diag -> security`.
 Anything else needs a note in ARCHITECTURE.md from the integrator.
 

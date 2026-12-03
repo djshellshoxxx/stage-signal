@@ -1,6 +1,6 @@
 # Module spec: broadcast (MOD-12 session logic)
 
-Namespace `ss::broadcast`, directory `core/broadcast`. Declared dependencies: `base`, `model`, `record` (see
+Namespace `ss::broadcast`, directory `core/broadcast`. Declared dependencies: `base`, `model`, `record`, `security` (see
 "Dependency edges"). Portable C++17, no threads, no network, no process spawning in this module. It owns settings and
 validation, the publication confirmation (start token), the session state machine with reconnect, the argv for the
 **external** ffmpeg process, the interpretation of ffmpeg's output, redaction, and the status the UI shows. The app
@@ -11,8 +11,8 @@ supplies process spawning (`IProcessFactory`), the media feed (`IMediaFeed`) and
 * `broadcast -> record`: the module reuses `ss::record::ff` (input offsets, endpoint check, encoder/keyframe argv
   pieces, argv check), `EncoderChoice`/`isEligibleEncoder`, and `SinkFanout` (the bounded network queue). The task
   listed `base, model, security`; **`docs/ARCHITECTURE.md` needs a note for this extra edge** (not edited here).
-* `security` headers are **not included**. Secrets are modelled by a plain `SecretRef` ("ref:<id>") and an
-  `ISecretResolver` interface (`exists`, `resolve`) that the security/app layer implements.
+* `broadcast -> security`: broadcast diagnostics use the shared security redactor. Secrets are modelled by a plain
+  `SecretRef` ("ref:<id>") and an `ISecretResolver` interface (`exists`, `resolve`) that the security/app layer implements.
 
 ## Requirement ids
 
@@ -117,15 +117,20 @@ libx264 are refused) and inputs equal to the stream size.
 * Failure texts used by the classifier were captured from real runs: TLS verification, `Connection refused`,
   `Failed to resolve hostname ... Name or service not known`, `Cannot read RTMP handshake response`, `Input/output error`,
   `Unrecognized option` (exit 8). ffmpeg echoes the full output URL, including the stream key, in several of them;
-  everything read from the process is redacted before it is stored.
+  the session applies redaction before retaining and capping the stderr tail.
 * **Not verified:** an actual publish to an RTMPS/RTMP/SRT server (none available), certificate and host-name checking
   on non-GnuTLS TLS backends (OpenSSL, Schannel, SecureTransport builds), hardware-encoder option behaviour.
 
 ## Secrets and redaction (REQ-B03)
 
-Settings hold only `SecretRef`s; exports contain no reference and no secret; logs, status and error text pass through
-`redactText` (URL userinfo, path and query removed, host/port kept). ffmpeg errors that echo the URL are redacted
-before storage. A missing or malformed secret blocks the start with an actionable message and never retries.
+Settings hold only `SecretRef`s. Exports omit references and secrets. Broadcast `redactText` masks URL userinfo, path,
+query, and supplied literal secrets, then applies the shared security redactor for option values, authorization fields,
+and filesystem usernames. The session assembles each physical stderr line in private scratch (up to 16 KiB),
+then redacts it at CR, LF, or process exit. Overlong lines are discarded through the delimiter or exit and replaced
+by a fixed diagnostic. The retained tail holds at most 8 KiB of redacted text. When exit leaves only an oversized
+line, the exit code supplies the fallback classification. Adapter startup error details are replaced with a fixed
+message because a failed child launcher has access to the materialized argv. The redactor recognizes supported
+credential formats. The session does not retain resolved values for matching unlabelled literal echoes. A missing or malformed secret blocks the start with an actionable message.
 
 ## Status struct
 
@@ -133,14 +138,15 @@ before storage. A missing or malformed secret blocks the start with an actionabl
 sent, dropped frames (ffmpeg drop_frames across processes + chunks dropped by the feed), reconnect attempts/total,
 outage elapsed, next attempt in, generation, last 10 errors (kind, redacted message, terminal), secrets report}`.
 
-## Tests (`tests/unit/broadcast/test_broadcast.cpp`, 63 cases, doctest; no ffmpeg, no network, no sleeping)
+## Tests (`tests/unit/broadcast/test_broadcast.cpp`, 68 cases, doctest; no ffmpeg, no network, no sleeping)
 
 REQ-B01: defaults, availability, validation of every field, encryption labelling, BASE fallbacks, upload warning,
 RTMPS/RTMP/SRT argv (TLS flags, units, order), passphrase length, rejection of MJPEG/libx264/mismatched inputs/URL
 inputs/option-like host, shared `-itsoffset` delay compensation, summary and hash, settings round trip.
 REQ-B02: Show/System/Remote refused, no token no start, UI/keyboard/MIDI accepted, single use, expiry, bound to summary,
-replacement, double start. REQ-B03: redaction, exports, display line, URL-echoing stderr, secret only in the spawned
-argv, status says PARTIAL, missing secret, secret vanishing before reconnect. REQ-B04: Live only after growth,
+replacement, double start. REQ-B03: redaction, exports, display line, URL-echoing stderr, authorization fields in the
+classifier and session status/log, redaction before the stderr-tail limit, secret only in the spawned argv, status
+says PARTIAL, missing secret, secret vanishing before reconnect. REQ-B04: Live only after growth,
 state sequence, measured status, schedule 1/2/4/8/15 with jitter bounds and the 120 s deadline, deterministic
 jitter from the rng, fresh queue/keyframe per attempt, terminal vs retryable failures, classifier on real texts,
 reconnect disabled, stable vs flapping, stall, connect timeout, unexpected clean exit, progress parser. REQ-B05:
@@ -154,8 +160,7 @@ list, fake process behaviour.
 Complete and unit-tested: settings, validation, token gating, state machine, reconnect, classifier, progress parser,
 command builders, redaction, status, `IProcess` fake, fan-out adapter.
 
-* **REQ-B03 / section 15 secret handling is PARTIAL, not solved.** Secrets are never stored in settings, exports, logs
-  or status, and are resolved only at spawn, but ffmpeg receives the stream key (in the URL) and the SRT passphrase
+* **REQ-B03 / section 15 secret handling is PARTIAL, not solved.** Settings and exports contain no resolved secrets. Supported credential forms are redacted from diagnostics as described above. ffmpeg receives the stream key (in the URL) and the SRT passphrase
   (as an option) **on its command line**, which other processes of the same user, and administrators, can read while
   the stream runs (`/proc/<pid>/cmdline` on Linux, process listings on Windows/macOS). Mitigations documented, none
   removes the exposure: resolve late, wipe temporary copies, run the show machine under a dedicated OS account,
