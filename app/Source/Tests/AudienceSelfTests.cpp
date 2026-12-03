@@ -358,6 +358,75 @@ SelfTestResult operatorControlsWritePrefs() {
     return saved ? SelfTestResult{true, "audio-loss policy, true-peak opt-in and the three text options reach the saved preferences"}
                  : SelfTestResult{false, "a control did not reach the saved preferences"};
 }
+
+SelfTestResult textClearHonoursTarget() {
+    Catcher cat;
+    AppConfig cfg; cfg.headless = true; cfg.startAudio = false;
+    AppController c(makeFakeAdapterSet(false), cfg);
+    c.ui().addListener(&cat);
+    REQUIRE_T(c.start().ok(), "start text routing controller");
+    REQUIRE_T(c.loadShow(overlayDocument("Text clear targets", false, false)).ok(), "load text routing show");
+    REQUIRE_T(selectIndependentBlackField(c, "Text clear targets"), "select independent black scene");
+    REQUIRE_T(waitPoll(c, [&] { return overlayStateMatches(c, "Text clear targets", false, false); }, 4000), "black scene baseline");
+
+    auto pixelsMatch = [&](bool first, bool second, Ns after) {
+        const auto snapshot = c.ui().snapshot();
+        for (OutputId id : {OutputId{1}, OutputId{2}}) {
+            const auto* state = snapshot ? snapshot->show.output(id) : nullptr;
+            if (!state || !state->hasScene || state->sceneId != 1 || state->params.brightness > 0.f || state->showBpmKey) return false;
+            const auto frame = c.ui().latestFrame(id);
+            if (!frame || frame->info.producedNs <= after || frame->pixels.rgba.empty()) return false;
+            bool visible = false;
+            for (std::size_t p = 0; p + 3 < frame->pixels.rgba.size(); p += 4)
+                if (frame->pixels.rgba[p] || frame->pixels.rgba[p + 1] || frame->pixels.rgba[p + 2]) { visible = true; break; }
+            if (visible != (id == 1 ? first : second)) return false;
+        }
+        return true;
+    };
+    auto publish = [&] {
+        TextOptions options; options.fadeSec = 0.0;
+        if (!c.media().setTextBanner("Keep this message", options, kAllOutputs, 320, 240).ok()) return false;
+        return waitPoll(c, [&] { return pixelsMatch(true, true, 0); }, 4000);
+    };
+    auto clear = [&](OutputId target, bool accepted) {
+        ss::Action action; action.actionId = ss::id(ss::ActionId::TextClear);
+        action.source = ss::ActionSource::Ui; action.target = target;
+        const auto ticket = c.ui().submitAction(action);
+        if (!ticket.result.queued) return false;
+        return waitPoll(c, [&] {
+            for (const auto& outcome : cat.actions)
+                if (outcome.correlationId == ticket.correlationId) return outcome.accepted == accepted;
+            return false;
+        }, 4000);
+    };
+
+    REQUIRE_T(publish(), "publish a banner to both outputs before targeted clear");
+    REQUIRE_T(clear(2, true), "targeted TextClear was not accepted");
+    auto after = c.clock().nowMonotonic();
+    REQUIRE_T(waitPoll(c, [&] { return pixelsMatch(true, false, after); }, 4000), "TextClear for output 2 changed output 1 or left output 2 visible");
+    REQUIRE_T(publish(), "republish banners before invalid clear");
+    REQUIRE_T(clear(99, false), "unknown TextClear target was accepted");
+    after = c.clock().nowMonotonic();
+    REQUIRE_T(waitPoll(c, [&] { return pixelsMatch(true, true, after); }, 4000), "invalid TextClear changed a rendered output");
+
+    ss::Action select; select.actionId = ss::id(ss::ActionId::SelectOutput); select.source = ss::ActionSource::Ui; select.value = 2.0;
+    REQUIRE_T(c.ui().submitAction(select).result.queued, "queue output selection");
+    REQUIRE_T(waitPoll(c, [&] { return c.ui().snapshot()->show.selectedOutput == 2; }, 4000), "select output 2 for operator clear");
+    MediaTextPanel panel(c.ui());
+    juce::Button* button = nullptr;
+    for (auto* child : panel.getChildren())
+        if (auto* candidate = dynamic_cast<juce::Button*>(child); candidate && candidate->getButtonText() == "Clear published") button = candidate;
+    REQUIRE_T(button && button->onClick, "find Clear published control");
+    button->onClick();
+    after = c.clock().nowMonotonic();
+    REQUIRE_T(waitPoll(c, [&] { return pixelsMatch(true, false, after); }, 4000), "operator clear did not preserve the unselected output");
+    REQUIRE_T(clear(kAllOutputs, true), "all-output clear was not accepted");
+    after = c.clock().nowMonotonic();
+    REQUIRE_T(waitPoll(c, [&] { return pixelsMatch(false, false, after); }, 4000), "all-output clear left a published banner");
+    c.ui().removeListener(&cat);
+    c.stop();
+    return {true, "targeted action and operator clear preserve the other output; invalid targets change nothing; all-output clear works"};
+}
 }  // namespace
 
 void registerAudienceSelfTests(SelfTestRegistry& r) {
@@ -369,6 +438,7 @@ void registerAudienceSelfTests(SelfTestRegistry& r) {
     r.add("audience: show reload replaces policies and rejected routes preserve state", showReloadReplacesOutputPolicies);
     r.add("audience: SetPref validates policy, limiter and text options", prefsAreValidated);
     r.add("audience: operator controls write the saved preferences", operatorControlsWritePrefs);
+    r.add("audience: TextClear preserves unselected rendered outputs", textClearHonoursTarget);
 }
 
 }  // namespace ss::app

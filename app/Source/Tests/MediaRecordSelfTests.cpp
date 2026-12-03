@@ -3,11 +3,13 @@
 // (skipped, with a stated reason, where /bin/sh does not exist). Real ffmpeg is never required.
 #include <chrono>
 #include <fstream>
+#include <filesystem>
 #include <thread>
 #include <juce_graphics/juce_graphics.h>
 #include "App/Media/MediaLayers.h"
 #include "App/MediaWorker.h"
 #include "Engine/Media/NativeProcess.h"
+#include "Engine/Desktop/DesktopSystem.h"
 #include "Tests/SelfTest.h"
 #include "ss/base/actions.hpp"
 #include "ss/record/wav.hpp"
@@ -192,8 +194,39 @@ SelfTestResult idleIsDisarmed() {
     return {true, "idle, non-user sources refused, camera Unsupported"};
 }
 
+SelfTestResult recordingFolderProbe() {
+    namespace fs = std::filesystem;
+    TempDir t;
+    const auto root = fs::u8path(t.path());
+    FsyncDurableFileSystem disk;
+    const auto kept = root / "existing";
+    const auto first = root / ".ss-probe.tmp";
+    REQUIRE_T(disk.writeFile(kept.u8string(), "keep", false).ok(), "could not create fixture");
+    std::error_code ec;
+    fs::create_hard_link(kept, first, ec);
+    REQUIRE_T(!ec, "could not create hard-link fixture");
+    REQUIRE_T(disk.folderWritable(t.path()), "occupied first name prevented a writable folder probe");
+    REQUIRE_T(fs::equivalent(kept, first, ec) && !ec, "probe replaced the existing hard link");
+    const auto contents = disk.readFile(kept.u8string(), 4);
+    REQUIRE_T(contents.ok() && contents.value() == "keep", "probe changed existing file bytes");
+    REQUIRE_T(!fs::exists(root / ".ss-probe.tmp.1"), "private probe left behind");
+    for (int n = 1; n < 16; ++n) {
+        const auto path = root / (".ss-probe.tmp." + std::to_string(n));
+        REQUIRE_T(disk.writeFile(path.u8string(), "keep", false).ok(), "could not reserve test names");
+    }
+    REQUIRE_T(!disk.folderWritable(t.path()), "probe exceeded its bounded name search");
+    for (int n = 1; n < 16; ++n) {
+        const auto path = root / (".ss-probe.tmp." + std::to_string(n));
+        const auto data = disk.readFile(path.u8string(), 4);
+        REQUIRE_T(data.ok() && data.value() == "keep", "probe changed an occupied filename");
+    }
+    return {true, "folder check preserves occupied names and removes its own probe"};
+}
+
 SelfTestResult recordWavOnly() {
     TempDir t;
+    const auto existing = t.dir.getChildFile(".ss_write_test");
+    REQUIRE_T(existing.replaceWithText("keep"), "could not prepare recording folder");
     Rig r(false);                                   // fake supervisor: ffmpeg absent
     r.w.configure(r.cfg(t, ""));
     REQUIRE_T(r.w.start().ok(), "start");
@@ -207,6 +240,7 @@ SelfTestResult recordWavOnly() {
     MediaView m; RecordView rv; BroadcastView b;
     r.w.fillView(m, rv, b);
     REQUIRE_T(rv.bytesWritten > 48000 && rv.markers == 1 && !rv.videoOn, "record view numbers");
+    REQUIRE_T(existing.loadFileAsString() == "keep", "recording changed an existing file during its folder check");
     REQUIRE_T(rv.note.find("ffmpeg") != std::string::npos, "missing ffmpeg must be stated");
     juce::Array<juce::File> wavs;
     t.dir.findChildFiles(wavs, juce::File::findFiles, false, "*.wav*");
@@ -317,6 +351,7 @@ void registerMediaRecordSelfTests(SelfTestRegistry& r) {
     r.add("media:ffmpeg-discovery", probeFake);
     r.add("media:image-and-text", imageAndText);
     r.add("media:idle-and-disarmed", idleIsDisarmed);
+    r.add("record:folder-probe-preserves-files", recordingFolderProbe);
     r.add("record:wav-only", recordWavOnly);
     r.add("record:no-audio-fails", recordNoAudio);
     r.add("record:video-via-fake-ffmpeg", recordVideoFake);

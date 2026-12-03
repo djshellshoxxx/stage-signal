@@ -19,18 +19,18 @@
 ## Behaviour
 
 - Save file: one header line with kind, time, length and SHA-256, then the show JSON. Torn or flipped files fail.
-- Atomic save: write temp, flush, rename. Keeps `.bak1` to `.bak3`.
+- Atomic save: exclusively create an unused temporary sibling, flush its original handle, verify and rename. Occupied names are preserved; the search stops after 16 candidates. Keeps `.bak1` to `.bak3` during successful saves, with interrupted rotation still an open limitation.
 - Autosave: at most once per 30 seconds while dirty, to the recovery file only.
 - Validation: size, nesting, array counts, unique ids, references, ranges, UTF-8 text, names, patch fits, IPv4 destinations, canonical media paths, action id registry, and rejection of executable-looking keys. See [Show File Format and Migration](Show-File-Format-and-Migration).
 - Migration: back up exact bytes first, apply steps in memory, validate, save only on explicit save.
 
 ## Tests
 
-`tests/unit/persist`: 58 doctest cases in `test_bundle.cpp`, `test_misc.cpp`, `test_session.cpp`, `test_show_json.cpp` and `test_store.cpp`, with `fixtures.hpp`. Includes crash and disk-full fault injection through `MemFileSystem`.
+`tests/unit/persist`: 78 doctest cases in `test_bundle.cpp`, `test_misc.cpp`, `test_session.cpp`, `test_show_json.cpp` and `test_store.cpp`, with `fixtures.hpp`. Includes crash/disk-full fault injection and native Linux occupied-file/link preservation. See the current [handoff](../HANDOFF.md) for executed results and platform boundaries.
 
 ## Status (from `docs/specs/persist.md`)
 
-- Done and unit tested on Linux (gcc 13 and clang).
-- Partial: `StdFileSystem` flush is not an fsync. Durability needs an app file system that fsyncs the file and the directory. Rename is exercised on POSIX only.
+- Portable data paths and native exclusive creation tested on Linux with GCC 14.2.
+- Partial: `writeNewFile` syncs its original handle, while legacy `StdFileSystem::writeFile` only flushes the stream. Directory durability, simultaneous writers, backup transactions and cleanup failures still need work. Windows/macOS native execution is not established by the Linux run.
 - Not done: the zip container (app layer), a real migration (only a fake schema 0 is tested), overlap checks for patches (lighting's job), enforcing "disarmed" after a restore (the app must obey), and a file association.
 - Needs from others: `ShowDocument` has no place for migration history or unknown metadata, so `ShowExtras` carries them. The integrator must keep them from load to save. Lighting should treat the `destination` field as empty in portable imports.

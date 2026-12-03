@@ -35,9 +35,20 @@ tiers or action ids. Other unknown keys are ignored with a warning. `metadata` i
 
 ## Atomic save (REQ-X01)
 `ShowStore::save` serialises and validates before changing any files. It refuses to overwrite a newer schema or envelope version, or an
-existing file that exceeds the inspection limits or cannot be read. It removes stale temps, writes and flushes `<path>.tmp`, reads it back,
+existing file that exceeds the inspection limits or cannot be read. It exclusively creates a temporary sibling, writes and flushes it, reads it back,
 verifies the checksum and revalidates it before rotating backups (only a *valid* previous file is rotated)
 and committing via an atomic rename. After the commit it removes `.recovery`. Failures before the commit preserve the previous file.
+Explicit saves, backup copies, autosaves and settings reserve a sibling name, starting with `<path>.tmp` then
+`.tmp.1` through `.tmp.15`. An occupied name is preserved. Any other error stops the save. If all names are
+occupied, the write returns `ResourceExhausted`. A crash can leave a partial sibling. Maintenance on a trusted,
+idle directory can remove abandoned files. The legacy `removeStaleTemps` helper removes only the three original
+unnumbered temp names. Saving no longer invokes it.
+
+The native exclusive write flushes the original open handle before close. Legacy `StdFileSystem::writeFile`
+flushes its C++ stream only. Readback, rename and best-effort cleanup subsequently address the temp by name
+and assume the directory stays under trusted control. Directory-entry durability after power loss, racing
+replacement of the parent directory or its contents, and simultaneous writers rotating the same backups
+are outside this guarantee.
 `load`: primary, else newest valid backup with an operator note; a newer-format primary is reported, never skipped.
 Crash-at-write coverage: every mutating filesystem op of a rotating save is crashed with torn fractions 0, 0.4, 0.99 (and DiskFull for
 every op); afterwards `load` returns the old or the new version and the next save works. The fake can drop unflushed data on crash, which
@@ -92,8 +103,8 @@ Threading: no threads inside; the owner serialises calls per `ShowSession`. File
 
 ## Status
 - Done and unit-tested: all of the above on Linux (gcc 13 and clang), including crash/disk-full fault injection.
-- Partial: `StdFileSystem::writeFile(flush=true)` flushes the C++ stream, which is not an fsync. For real durability supply an app
-  `IFileSystem` that fsyncs the file and the directory; the atomic-save logic and its tests do not change. `std::filesystem::rename`
+- Partial: exclusive writes sync file contents before rename. Directory-entry durability requires a separate directory
+  sync after rename. The legacy truncating write uses a stream flush in the standard backend. `std::filesystem::rename`
   replaces atomically on POSIX and (MSVC) via MoveFileEx; not exercised on Windows or macOS here.
 - Not done: the ZIP container (app layer, `juce::ZipFile`); a real migration (schema major is 1, only the framework exists and is
   tested with a fake legacy schema 0); overlap validation of fixture patches (lighting module's job); enforcing "disarmed" after a

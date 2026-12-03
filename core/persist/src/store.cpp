@@ -25,6 +25,18 @@ bool parseDecimal(const std::string& text, Int& value) {
     return parsed.ec == std::errc{} && parsed.ptr == end;
 }
 
+// Each save owns only the candidate it created. A crash can leave its reservation behind.
+Result<std::string> writeTemp(IFileSystem& fs, const std::string& path, const std::string& bytes) {
+    const std::string first = path + ".tmp";
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const std::string candidate = attempt == 0 ? first : first + "." + std::to_string(attempt);
+        const auto created = fs.writeNewFile(candidate, bytes, true);
+        if (!created.ok()) return created.error();
+        if (created.value()) return candidate;
+    }
+    return makeError(ErrorCategory::ResourceExhausted, "all save temporary names are occupied", Recoverability::OperatorAction);
+}
+
 Error corrupt() { return makeError(ErrorCategory::DecodeFailure, "save file is damaged or incomplete", Recoverability::OperatorAction); }
 }  // namespace
 
@@ -66,8 +78,9 @@ Result<std::string> openEnvelope(const std::string& bytes, EnvelopeInfo* info) {
 }
 
 Status atomicWriteFile(IFileSystem& fs, const std::string& path, const std::string& content) {
-    const std::string tmp = path + ".tmp";
-    if (auto st = fs.writeFile(tmp, content, true); !st.ok()) { fs.remove(tmp); return st; }
+    const auto created = writeTemp(fs, path, content);
+    if (!created.ok()) return created.error();
+    const auto& tmp = created.value();
     auto back = fs.readFile(tmp, content.size() + 1);
     if (!back || back.value() != content) { fs.remove(tmp); return makeError(ErrorCategory::InternalFault, "write verification failed", Recoverability::Retryable); }
     if (auto st = fs.rename(tmp, path); !st.ok()) { fs.remove(tmp); return st; }
@@ -110,10 +123,10 @@ Status ShowStore::save(const model::ShowDocument& doc, const JsonWriteOptions& o
         }
     }
 
-    removeStaleTemps();
     const std::string bytes = makeEnvelope(json.value(), "save", clock_.wallUnixNs() / kNsPerMs);
-    const std::string tmp = path_ + ".tmp";
-    if (auto st = fs_.writeFile(tmp, bytes, true); !st.ok()) { fs_.remove(tmp); return st; }
+    const auto created = writeTemp(fs_, path_, bytes);
+    if (!created.ok()) return created.error();
+    const auto& tmp = created.value();
     {   // validate what is actually on disk
         auto back = fs_.readFile(tmp, kMaxFileBytes);
         bool ok = back.ok() && back.value() == bytes;

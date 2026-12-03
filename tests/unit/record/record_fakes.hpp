@@ -46,7 +46,8 @@ public:
     };
 
     ss::Result<std::unique_ptr<ss::record::ISegmentFile>> createFile(const std::string& name) override {
-        files[name] = MemFile{};
+        if (!files.try_emplace(name).second)
+            return ss::makeError(ss::ErrorCategory::InvalidArgument, "recording segment already exists");
         return std::unique_ptr<ss::record::ISegmentFile>(new File(*this, name));
     }
     // Power loss: everything not flushed durably disappears; open files are left as they were at the last flush.

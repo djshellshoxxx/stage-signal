@@ -285,3 +285,55 @@ TEST_CASE("REQ-X01: MemFileSystem fault injection semantics") {
     CHECK(fs.get("/d/a") == "ABCDE");                // torn write
     CHECK_FALSE(fs.writeFile("/nodir/x", "a", true).ok());
 }
+
+TEST_CASE("REQ-X01: native exclusive creation preserves existing linked files") {
+    namespace fsys = std::filesystem;
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const fsys::path root = fsys::temp_directory_path() / ("ss_exclusive_test_" + stamp);
+    REQUIRE(fsys::create_directory(root));
+    struct Cleanup {
+        fsys::path dir;
+        ~Cleanup() { std::error_code ec; fsys::remove_all(dir, ec); }
+    } cleanup{root};
+    StdFileSystem fs;
+    const auto original = root / "original";
+    REQUIRE(fs.writeFile(original.u8string(), "original contents", true).ok());
+    const auto verifyOccupied = [&](const fsys::path& occupied) {
+        const auto result = fs.writeNewFile(occupied.u8string(), "replacement", true);
+        REQUIRE(result.ok());
+        CHECK_FALSE(result.value());
+        const auto read = fs.readFile(original.u8string(), 64);
+        REQUIRE(read.ok());
+        CHECK(read.value() == "original contents");
+    };
+    const auto occupiedDir = root / "directory";
+    REQUIRE(fsys::create_directory(occupiedDir));
+    const auto dirResult = fs.writeNewFile(occupiedDir.u8string(), "unused", true);
+    CHECK_FALSE((dirResult.ok() && dirResult.value()));
+    CHECK(fsys::is_directory(occupiedDir));
+    const auto destination = root / fsys::u8path(u8"r\u00e9glages");
+    const auto hard = root / fsys::u8path(u8"r\u00e9glages.tmp");
+    std::error_code ec;
+    fsys::create_hard_link(original, hard, ec);
+    REQUIRE_FALSE(ec);
+    verifyOccupied(hard);
+    REQUIRE(atomicWriteFile(fs, destination.u8string(), "updated").ok());
+    REQUIRE(fs.readFile(destination.u8string(), 64).value() == "updated");
+    CHECK(fs.readFile(original.u8string(), 64).value() == "original contents");
+    CHECK(fsys::equivalent(original, hard));
+    const auto link = root / "symbolic-link";
+    fsys::create_symlink(original, link, ec);
+#if defined(_WIN32)
+    if (ec) return; // symbolic links can require extra privileges; the hard-link check always runs
+#else
+    REQUIRE_FALSE(ec);
+#endif
+    verifyOccupied(link);
+    CHECK(fsys::is_symlink(link));
+    fsys::remove(original);
+    // A dangling link is occupied too.
+    const auto dangling = fs.writeNewFile(link.u8string(), "replacement", true);
+    CHECK_FALSE((dangling.ok() && dangling.value()));
+    CHECK(fsys::is_symlink(link));
+    CHECK_FALSE(fsys::exists(original));
+}

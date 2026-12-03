@@ -1,7 +1,17 @@
 #include "ss/persist/fs.hpp"
+#include "ss/base/utf8.hpp"
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <fcntl.h>
+#endif
+#endif
 #include <filesystem>
 #include <fstream>
 #include <system_error>
@@ -59,6 +69,43 @@ Status StdFileSystem::writeFile(const std::string& path, const std::string& data
     out.close();
     if (out.fail()) return makeError(ErrorCategory::DiskFull, "write failed", Recoverability::OperatorAction);
     return okStatus();
+}
+
+Result<bool> StdFileSystem::writeNewFile(const std::string& path, const std::string& data, bool flush) {
+    if (path.empty() || path.find('\0') != std::string::npos || !utf8::isValid(path)) return makeError(ErrorCategory::InvalidArgument, "invalid file name");
+    // The C11 x modifier makes creation exclusive in the same open that obtains our write handle.
+#if defined(_WIN32)
+    const auto nativePath = toPath(path);
+    std::FILE* file = nullptr;
+    const int openError = _wfopen_s(&file, nativePath.c_str(), L"wbxN");
+#else
+    std::FILE* file = std::fopen(path.c_str(), "wbx");
+    const int openError = errno;
+#endif
+    if (!file) {
+        if (openError == EEXIST) return false;
+        return ioError(std::error_code(openError, std::generic_category()));
+    }
+    int failure = 0;
+    if (std::fwrite(data.data(), 1, data.size(), file) != data.size() || std::fflush(file) != 0) failure = errno ? errno : EIO;
+    if (!failure && flush) {
+#if defined(_WIN32)
+        if (_commit(_fileno(file)) != 0) failure = errno;
+#else
+        const int fd = fileno(file);
+#if defined(__APPLE__)
+        if (::fcntl(fd, F_FULLFSYNC) != 0 && ::fsync(fd) != 0) failure = errno;
+#else
+        if (::fsync(fd) != 0) failure = errno;
+#endif
+#endif
+    }
+    if (std::fclose(file) != 0 && !failure) failure = errno ? errno : EIO;
+    if (failure) {
+        remove(path); // best effort only after exclusive creation succeeded
+        return ioError(std::error_code(failure, std::generic_category()));
+    }
+    return true;
 }
 
 Status StdFileSystem::rename(const std::string& from, const std::string& to) {
@@ -140,6 +187,21 @@ Status MemFileSystem::writeFile(const std::string& path, const std::string& data
     files_[path] = data;
     if (flush) unflushed_.erase(path); else unflushed_.insert(path);
     return okStatus();
+}
+
+Result<bool> MemFileSystem::writeNewFile(const std::string& path, const std::string& data, bool flush) {
+    if (crashed_) return crashedError();
+    if (path.empty() || path.find('\0') != std::string::npos || !utf8::isValid(path)) return makeError(ErrorCategory::InvalidArgument, "invalid file name");
+    if (files_.count(path) || dirs_.count(path)) return false;
+    const auto st = writeFile(path, data, flush);
+    if (!st.ok()) {
+        if (!crashed_) {
+            files_.erase(path);
+            unflushed_.erase(path);
+        }
+        return st.error();
+    }
+    return true;
 }
 
 Status MemFileSystem::rename(const std::string& from, const std::string& to) {

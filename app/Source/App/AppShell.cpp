@@ -806,9 +806,15 @@ void AppController::shellRegisterCommands() {
         media_.removeMedia(static_cast<std::size_t>(c.a));
         return ss::okStatus();
     });
-    registerActionHandler(ss::ActionId::TextClear, [this](const ss::Action&) {
-        media_.clearTextBanner();                                       // every output
-        ss::ActionResult r; r.accepted = true; return r;
+    registerActionHandler(ss::ActionId::TextClear, [this](const ss::Action& a) {
+        ss::ActionResult r;
+        const auto snapshot = showSnap_.get();
+        if (a.target != ss::kAllOutputs && (!snapshot || !snapshot->output(a.target))) {
+            r.reason = "Unknown text output.";
+            return r;
+        }
+        media_.clearTextBanner(a.target);
+        r.accepted = true; return r;
     });
     registerCommandHandler(AppCommandKind::SetRecordFolder, [this, reject](const AppCommand& c) {
         if (c.text.empty()) return reject("Choose a folder first.");

@@ -1,8 +1,11 @@
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <sstream>
 #include "doctest/doctest.h"
@@ -729,17 +732,175 @@ TEST_CASE("REQ-R04: journal tolerates a torn last line and flags corrupt lines")
     CHECK(recoverFromJournal(text, fs).segments[0].state == SegmentState::Missing);
     CHECK_FALSE(recoverFromJournal("", fs).journalPresent);
     CHECK(crc32("123456789", 9) == 0xCBF43926u);
+    CHECK(crc32(nullptr, 0) == 0u);
+    const std::string phrase = "The quick brown fox jumps over the lazy dog";
+    CHECK(crc32(phrase.data(), phrase.size()) == 0x414FA339u);
 }
 
-TEST_CASE("REQ-R05: real files through StdioRecorderFs and FileJournalSink") {
+TEST_CASE("REQ-R04: independent journals remain valid with concurrent writers") {
+    std::array<fake::MemJournal, 4> sinks;
+    std::array<std::future<bool>, 4> writers;
+    for (std::size_t i = 0; i < writers.size(); ++i) {
+        writers[i] = std::async(std::launch::async, [&, i] {
+            JournalWriter journal(sinks[i]);
+            bool ok = journal.begin("session-" + std::to_string(i), "profile", ProfileKind::AudioOnlyWav, 0).ok();
+            for (int marker = 0; marker < 100; ++marker)
+                ok = journal.marker("marker-" + std::to_string(marker), msToNs(marker)).ok() && ok;
+            return journal.end(true, "done", kNsPerSec).ok() && ok;
+        });
+    }
+    for (auto& writer : writers) REQUIRE(writer.get());
+    for (std::size_t i = 0; i < sinks.size(); ++i) {
+        const auto parsed = parseJournal(sinks[i].text());
+        REQUIRE(parsed.records.size() == 102);
+        CHECK(parsed.corruptLines == 0);
+        CHECK_FALSE(parsed.tornTail);
+        CHECK(parsed.records.front().sessionId == "session-" + std::to_string(i));
+        CHECK(parsed.records.back().clean);
+        for (std::size_t marker = 0; marker < 100; ++marker)
+            CHECK(parsed.records[marker + 1].label == "marker-" + std::to_string(marker));
+    }
+}
+
+TEST_CASE("REQ-R05: opening a new native journal preserves existing files and links") {
+    namespace fsys = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = fsys::temp_directory_path() / ("ss_journal_collision_" + std::to_string(stamp));
+    REQUIRE(fsys::create_directory(dir));
+    struct Cleanup {
+        fsys::path dir;
+        ~Cleanup() { std::error_code ec; fsys::remove_all(dir, ec); }
+    } cleanup{dir};
+    const auto existing = dir / "existing.journal";
+    const std::string oldContents = "previous journal\n";
+    REQUIRE(bool(std::ofstream(existing, std::ios::binary) << oldContents));
+    const auto reject = [](const std::string& path) {
+        FileJournalSink next;
+        CHECK_FALSE(next.open(path).ok());
+        CHECK_FALSE(next.appendLine("different session").ok());
+    };
+    const auto unchanged = [&] {
+        std::ifstream file(existing, std::ios::binary);
+        REQUIRE(file.is_open());
+        const std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        CHECK(contents == oldContents);
+    };
+
+    SUBCASE("ordinary existing journal") {
+        reject(existing.u8string());
+        unchanged();
+    }
+    SUBCASE("existing hard link") {
+        const auto link = dir / "hard.journal";
+        REQUIRE_NOTHROW(fsys::create_hard_link(existing, link));
+        reject(link.u8string());
+        CHECK(fsys::equivalent(existing, link));
+        unchanged();
+    }
+    SUBCASE("existing and dangling symbolic links") {
+        const auto link = dir / "symbolic.journal";
+        std::error_code ec;
+        fsys::create_symlink(existing, link, ec);
+#if defined(_WIN32)
+        if (ec) return; // Windows may restrict symlink creation.
+#else
+        REQUIRE_FALSE(ec);
+#endif
+        reject(link.u8string());
+        CHECK(fsys::is_symlink(link));
+        unchanged();
+        REQUIRE(fsys::remove(existing));
+        reject(link.u8string());
+        CHECK(fsys::is_symlink(link));
+        CHECK_FALSE(fsys::exists(existing));
+    }
+    SUBCASE("embedded NUL path") {
+        const auto target = dir / "invalid.journal";
+        auto invalid = target.u8string();
+        invalid.push_back('\0');
+        invalid += "suffix";
+        reject(invalid);
+        CHECK_FALSE(fsys::exists(target));
+    }
+}
+
+TEST_CASE("REQ-R05: creating a native segment preserves an existing file or link") {
+    namespace fsys = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = fsys::temp_directory_path() / ("ss_record_collision_" + std::to_string(stamp));
+    REQUIRE(fsys::create_directory(dir));
+    struct Cleanup {
+        fsys::path dir;
+        ~Cleanup() { std::error_code ec; fsys::remove_all(dir, ec); }
+    } cleanup{dir};
+    StdioRecorderFs fs(dir.u8string());
+
+    const std::string previous = "previous recording";
+    const auto original = dir / "original.wav";
+    REQUIRE(bool(std::ofstream(original, std::ios::binary) << previous));
+    const auto unchanged = [&](const std::string& name) {
+        const auto contents = fs.readPrefix(name, 100);
+        REQUIRE(contents.ok());
+        CHECK(contents.value() == previous);
+    };
+
+    SUBCASE("recording start collides with its generated segment name") {
+        const auto profile = audioProfile(1);
+        const std::string sessionId = "abcd1234";
+        const auto name = segmentFileName(0, sessionId, profile.spec().showName, 1, "wav");
+        REQUIRE(bool(std::ofstream(dir / name, std::ios::binary) << previous));
+        fake::MemJournal journal;
+        AudioOnlyRecorder recorder(profile, sessionId, 0, fs, journal);
+        const auto started = recorder.start();
+        CHECK_FALSE(started.ok());
+        CHECK_FALSE(recorder.running());
+        if (recorder.running()) recorder.stop(false);
+        unchanged(name);
+        CHECK(recorder.fileNames().empty());
+        const auto records = parseJournal(journal.text()).records;
+        REQUIRE(records.size() == 2);
+        CHECK(records.front().type == JournalType::Begin);
+        CHECK(records.back().type == JournalType::End);
+        CHECK_FALSE(records.back().clean);
+    }
+    SUBCASE("hard link collision") {
+        const auto link = dir / "segment.wav";
+        REQUIRE_NOTHROW(fsys::create_hard_link(original, link));
+        CHECK_FALSE(fs.createFile("segment.wav").ok());
+        CHECK(fsys::equivalent(original, link));
+        unchanged("original.wav");
+    }
+    SUBCASE("symbolic link collision") {
+        const auto link = dir / "segment.wav";
+        std::error_code ec;
+        fsys::create_symlink(original, link, ec);
+#if defined(_WIN32)
+        if (ec) return; // Windows may restrict symlink creation. The ordinary file and hard-link cases still run.
+#else
+        REQUIRE_FALSE(ec);
+#endif
+        CHECK_FALSE(fs.createFile("segment.wav").ok());
+        CHECK(fsys::is_symlink(link));
+        unchanged("original.wav");
+        REQUIRE(fsys::remove(original));
+        CHECK_FALSE(fs.createFile("segment.wav").ok());
+        CHECK(fsys::is_symlink(link));
+        CHECK_FALSE(fsys::exists(original));
+    }
+}
+
+TEST_CASE("REQ-R05: native recording and header recovery work in a UTF-8 folder") {
     namespace fsys = std::filesystem;
     const fsys::path dir = fsys::temp_directory_path() / "ss_record_test";
     fsys::remove_all(dir);
     fsys::create_directories(dir);
+    const auto wavDir = dir / fsys::u8path(u8"r\u00e9gie");
+    REQUIRE(fsys::create_directory(wavDir));
+    const auto journalPath = wavDir / fsys::u8path(u8"s\u00e9ance.journal");
     {
-        StdioRecorderFs sfs(dir.string());
+        StdioRecorderFs sfs(wavDir.u8string());
         FileJournalSink js;
-        REQUIRE(js.open((dir / "s.journal").string()).ok());
+        REQUIRE(js.open(journalPath.u8string()).ok());
         AudioOnlyRecorder rec(audioProfile(1, secToNs(10)), "abcd1234", 0, sfs, js);
         REQUIRE(rec.start().ok());
         auto blk = silenceBlock(48000, 1, 0.3f);
@@ -747,16 +908,28 @@ TEST_CASE("REQ-R05: real files through StdioRecorderFs and FileJournalSink") {
         for (int i = 0; i < 12; ++i) { REQUIRE(rec.write(view(blk, 1, 48000, idx)).ok()); idx += 48000; }
         REQUIRE(rec.stop().ok());
         REQUIRE(rec.fileNames().size() == 2);
-        CHECK(fsys::file_size(dir / rec.fileNames()[0]) == kWavHeaderBytes + 480000u * 3);
-        CHECK(fsys::file_size(dir / rec.fileNames()[1]) == kWavHeaderBytes + 96000u * 3);
+        CHECK(fsys::file_size(wavDir / rec.fileNames()[0]) == kWavHeaderBytes + 480000u * 3);
+        CHECK(fsys::file_size(wavDir / rec.fileNames()[1]) == kWavHeaderBytes + 96000u * 3);
         std::uint64_t sz = 0;
         CHECK(sfs.fileSize(rec.fileNames()[0], sz));
         CHECK_FALSE(sfs.fileSize("../escape", sz));
         CHECK_FALSE(sfs.createFile("sub/dir.wav").ok());
+        CHECK_FALSE(sfs.createFile("file:stream.wav").ok());
+        std::string invalidName = "invalid.wav";
+        invalidName.push_back('\0');
+        invalidName += "suffix";
+        CHECK_FALSE(sfs.createFile(invalidName).ok());
+        CHECK_FALSE(fsys::exists(wavDir / "invalid.wav"));
+        auto invalidDir = wavDir.u8string();
+        invalidDir.push_back('\0');
+        invalidDir += "suffix";
+        StdioRecorderFs invalidFs(invalidDir);
+        CHECK_FALSE(invalidFs.createFile("invalid-dir.wav").ok());
+        CHECK_FALSE(fsys::exists(wavDir / "invalid-dir.wav"));
         // simulate a crash after the fact: chop 100 bytes (partial frames) off the second file and corrupt its header
-        fsys::resize_file(dir / rec.fileNames()[1], kWavHeaderBytes + 96000u * 3 - 100);
+        fsys::resize_file(wavDir / rec.fileNames()[1], kWavHeaderBytes + 96000u * 3 - 100);
         js.close();
-        std::ifstream in(dir / "s.journal");
+        std::ifstream in(journalPath, std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         // drop the Close/End lines of segment 2 so it looks unclosed
         std::string cut;
@@ -766,7 +939,7 @@ TEST_CASE("REQ-R05: real files through StdioRecorderFs and FileJournalSink") {
         CHECK(rep.segments[0].state == SegmentState::Complete);
         CHECK(rep.segments[1].state == SegmentState::RecoveredWav);
         CHECK(rep.segments[1].note.find("partial frame") != std::string::npos);
-        const auto sz2 = fsys::file_size(dir / rec.fileNames()[1]);
+        const auto sz2 = fsys::file_size(wavDir / rec.fileNames()[1]);
         CHECK((sz2 - kWavHeaderBytes) % 3 == 0);
         auto hdr = sfs.readPrefix(rec.fileNames()[1], 128);
         REQUIRE(hdr.ok());

@@ -53,10 +53,11 @@ public:
 class IRecorderFs {
 public:
     virtual ~IRecorderFs() = default;
-    virtual Result<std::unique_ptr<ISegmentFile>> createFile(const std::string& name) = 0;   // name only, never a path
+    // Exclusively creates a new file. The leaf name must be unoccupied.
+    virtual Result<std::unique_ptr<ISegmentFile>> createFile(const std::string& name) = 0;
 };
 
-// stdio-backed implementation rooted at a directory (the directory must already exist and be writable).
+// Stdio-backed implementation rooted at an existing, writable UTF-8 directory under trusted control.
 class StdioRecorderFs final : public IRecorderFs, public IRecoveryFs {
 public:
     explicit StdioRecorderFs(std::string dir) : dir_(std::move(dir)) {}
@@ -66,7 +67,6 @@ public:
     Status patch(const std::string& name, std::uint64_t offset, const std::string& bytes) override;
     Status truncate(const std::string& name, std::uint64_t newSize) override;
 private:
-    std::string path(const std::string& name) const;
     std::string dir_;
 };
 

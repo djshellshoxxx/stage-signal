@@ -116,7 +116,9 @@ MediaTextPanel::MediaTextPanel(UiModel& model) : PanelBase(model, "Media / Text"
     styleLabel(publishNote_, false);
     publishNote_.setText("Preview first. Publish shows the previewed text on the program output.", juce::dontSendNotification);
     clear_.onClick = [this] {
-        status_.setText(juce::String(overlay::sendAction(model_, ss::ActionId::TextClear, 0.0, kAllOutputs,
+        const auto snapshot = model_.snapshot();
+        const auto target = snapshot ? snapshot->show.selectedOutput : kAllOutputs;
+        status_.setText(juce::String(overlay::sendAction(model_, ss::ActionId::TextClear, 0.0, target,
                                                          &clearCorrelation_)),
                         juce::dontSendNotification);
     };

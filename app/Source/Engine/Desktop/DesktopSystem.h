@@ -25,6 +25,7 @@ class FsyncDurableFileSystem final : public IDurableFileSystem {
 public:
     ss::Result<std::string> readFile(const std::string& p, std::uint64_t m) override { return fs_.readFile(p, m); }
     ss::Status writeFile(const std::string& p, const std::string& d, bool flush) override;
+    ss::Result<bool> writeNewFile(const std::string& p, const std::string& d, bool flush) override { return fs_.writeNewFile(p, d, flush); }
     ss::Status rename(const std::string& a, const std::string& b) override { return fs_.rename(a, b); }
     ss::Status remove(const std::string& p) override { return fs_.remove(p); }
     bool exists(const std::string& p) override { return fs_.exists(p); }
