@@ -80,6 +80,51 @@ bool isSimpleId(const std::string& s) {
     return true;
 }
 
+std::size_t jsonDepth(const std::string& t) {
+    std::size_t depth = 0, maxDepth = 0;
+    bool inStr = false, esc = false;
+    for (char c : t) {
+        if (inStr) { if (esc) esc = false; else if (c == '\\') esc = true; else if (c == '"') inStr = false; continue; }
+        if (c == '"') inStr = true;
+        else if (c == '[' || c == '{') { if (++depth > maxDepth) maxDepth = depth; if (maxDepth > PersistLimits::kMaxJsonDepth) return maxDepth; }
+        else if (c == ']' || c == '}') { if (depth) --depth; }
+    }
+    return maxDepth;
+}
+
+bool isExecutableKey(std::string k) {
+    for (auto& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    static const char* deny[] = {"script", "scripts", "exec", "execute", "command", "commands", "cmd", "shell", "macro", "macros", "plugin",
+        "plugins", "hook", "hooks", "eval", "expression", "code", "onload", "oncue", "url", "uri", "include", "import", "require", "program",
+        "binary", "dll", "module", "modules", "run", "action_script", "javascript", "lua", "python"};
+    for (const char* d : deny) if (k == d) return true;
+    return false;
+}
+
+bool containsExecutableKey(const json& j) {
+    if (j.is_object()) {
+        for (auto it = j.begin(); it != j.end(); ++it)
+            if (isExecutableKey(it.key()) || containsExecutableKey(it.value())) return true;
+    } else if (j.is_array()) {
+        for (const auto& entry : j)
+            if (containsExecutableKey(entry)) return true;
+    }
+    return false;
+}
+
+bool exceedsMetadataDepth(const json& j, std::size_t depth = 0) {
+    if (depth > 12) return true;
+    if (!j.is_structured()) return false;
+    return std::any_of(j.begin(), j.end(), [&](const json& child) { return exceedsMetadataDepth(child, depth + 1); });
+}
+
+Status validateMetadata(const json& metadata) {
+    if (!metadata.is_object()) return bad("metadata must be an object");
+    if (exceedsMetadataDepth(metadata)) return bad("metadata nested too deeply");
+    if (containsExecutableKey(metadata)) return bad("executable behaviour is not allowed in a show file");
+    return okStatus();
+}
+
 std::size_t profileFootprint(const model::FixtureProfile& p) {
     std::size_t n = 0;
     for (const auto& c : p.channels) n += c.byteWidth;
@@ -337,10 +382,16 @@ Result<std::string> showToJson(const model::ShowDocument& src, const JsonWriteOp
     for (const auto& e : d.journal)
         j["journal"].push_back({{"monoNs", e.monoNs}, {"wallUnixMs", e.wallUnixMs}, {"kind", e.kind}, {"detail", e.detail}});
     if (!opt.extras.metadataJson.empty()) {
+        if (opt.extras.metadataJson.size() > Limits::kMaxJsonBytes) return tooMany("metadata");
+        if (opt.extras.metadataJson.find('\0') != std::string::npos) return bad("metadata contains a NUL byte");
+        if (jsonDepth(opt.extras.metadataJson) > PersistLimits::kMaxJsonDepth) return bad("metadata nested too deeply");
         json meta = json::parse(opt.extras.metadataJson, nullptr, false);
-        if (meta.is_discarded() || !meta.is_object()) return bad("metadata is not a JSON object");
+        if (auto st = validateMetadata(meta); !st.ok()) return st.error();
+        if (meta.dump().size() > PersistLimits::kMaxMetadataBytes) return tooMany("metadata");
         j["metadata"] = std::move(meta);
     }
+    for (const auto& entry : opt.extras.migrationHistory)
+        if (entry.size() > 128 || !utf8::isValid(entry)) return bad("migration record");
     if (!opt.extras.migrationHistory.empty()) j["migrations"] = opt.extras.migrationHistory;
     std::string text = j.dump(-1, ' ', false, json::error_handler_t::strict);
     if (text.size() > Limits::kMaxJsonBytes) return tooMany("serialised show size");
@@ -429,53 +480,22 @@ const json& needObj(const json& v, const char* what) {
     return v;
 }
 
-bool isExecutableKey(std::string k) {
-    for (auto& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    static const char* deny[] = {"script", "scripts", "exec", "execute", "command", "commands", "cmd", "shell", "macro", "macros", "plugin",
-        "plugins", "hook", "hooks", "eval", "expression", "code", "onload", "oncue", "url", "uri", "include", "import", "require", "program",
-        "binary", "dll", "module", "modules", "run", "action_script", "javascript", "lua", "python"};
-    for (const char* d : deny) if (k == d) return true;
-    return false;
-}
-
-void scanExecutable(const json& j, std::size_t depth) {
-    if (depth > 12) fail("metadata nested too deeply");
-    if (j.is_object()) {
-        for (auto it = j.begin(); it != j.end(); ++it) {
-            if (isExecutableKey(it.key())) fail("executable behaviour is not allowed in a show file");
-            scanExecutable(it.value(), depth + 1);
-        }
-    } else if (j.is_array()) {
-        for (const auto& e : j) scanExecutable(e, depth + 1);
-    }
-}
-
 void checkKeys(const json& o, std::initializer_list<const char*> allowed, const char* ctx, std::vector<std::string>& warnings) {
     for (auto it = o.begin(); it != o.end(); ++it) {
         bool known = false;
         for (const char* a : allowed) if (it.key() == a) { known = true; break; }
         if (known) continue;
         if (isExecutableKey(it.key())) fail(std::string("executable behaviour is not allowed in a show file (") + ctx + ")");
+        if (containsExecutableKey(it.value())) fail("executable behaviour is not allowed in a show file");
         if (warnings.size() < PersistLimits::kMaxWarnings)
             warnings.push_back(std::string("unsupported field ignored in ") + ctx + ": " + security::sanitizeForLog(it.key(), 48));
     }
 }
 
-std::size_t jsonDepth(const std::string& t) {
-    std::size_t depth = 0, maxDepth = 0;
-    bool inStr = false, esc = false;
-    for (char c : t) {
-        if (inStr) { if (esc) esc = false; else if (c == '\\') esc = true; else if (c == '"') inStr = false; continue; }
-        if (c == '"') inStr = true;
-        else if (c == '[' || c == '{') { if (++depth > maxDepth) maxDepth = depth; if (maxDepth > PersistLimits::kMaxJsonDepth) return maxDepth; }
-        else if (c == ']' || c == '}') { if (depth) --depth; }
-    }
-    return maxDepth;
-}
-
 Result<json> parseChecked(const std::string& text) {
     if (text.size() > Limits::kMaxJsonBytes) return makeError(ErrorCategory::ResourceExhausted, "show file larger than 8 MiB limit");
-    if (jsonDepth(text) > PersistLimits::kMaxJsonDepth) return makeError(ErrorCategory::InvalidArgument, "show file nested too deeply");
+    if (text.find('\0') != std::string::npos) return makeError(ErrorCategory::DecodeFailure, "show file contains a NUL byte");
+    if (jsonDepth(text) > PersistLimits::kMaxJsonDepth) return makeError(ErrorCategory::ResourceExhausted, "show file nested too deeply");
     json j = json::parse(text, nullptr, false);
     if (j.is_discarded() || !j.is_object()) return makeError(ErrorCategory::DecodeFailure, "show file is not valid JSON");
     return j;
@@ -486,8 +506,8 @@ Result<SchemaVersion> readSchema(const json& j) {
     if (!s || !s->is_object()) return makeError(ErrorCategory::InvalidArgument, "missing schema version");
     SchemaVersion v;
     try {
-        v.major = static_cast<std::uint32_t>(getU(*s, "major", 1000000, 0));
-        v.minor = static_cast<std::uint32_t>(getU(*s, "minor", 1000000, 0));
+        v.major = static_cast<std::uint32_t>(getU(*s, "major", UINT32_MAX, 0));
+        v.minor = static_cast<std::uint32_t>(getU(*s, "minor", UINT32_MAX, 0));
     } catch (const Fail& f) { return makeError(f.cat, f.msg); }
     return v;
 }
@@ -517,6 +537,7 @@ Result<ParsedShow> showFromJson(const std::string& text) {
         auto& w = out.warnings;
         checkKeys(j, {"format", "schema", "uuid", "name", "appVersion", "mode", "seed", "minDwellSec", "repeatHistory", "strobingDisabled", "tempoOverride", "keyOverride", "scenes", "cues",
                       "outputs", "media", "messages", "midi", "fixtureProfiles", "patches", "lighting", "quality", "journal", "metadata", "migrations"}, "document", w);
+        checkKeys(j["schema"], {"major", "minor"}, "schema", w);
         if (ver.value().minor > model::kSchemaMinor && w.size() < PersistLimits::kMaxWarnings)
             w.push_back("file uses a newer minor schema; unknown fields are ignored and will not be written back");
 
@@ -533,15 +554,19 @@ Result<ParsedShow> showFromJson(const std::string& text) {
             const auto& t = j["tempoOverride"];
             if (!t.is_object() || !t.contains("bpm") || !t["bpm"].is_number() || !t.contains("source") || !t["source"].is_string())
                 return bad("tempoOverride");
+            checkKeys(t, {"bpm", "source"}, "tempo override", w);
             const std::string src = t["source"].get<std::string>();
             if (src != "manual" && src != "tap") return bad("tempoOverride source");
             d.overrides.tempoActive = true; d.overrides.bpm = t["bpm"].get<double>(); d.overrides.tempoTap = src == "tap";
         }
         if (j.contains("keyOverride")) {
             const auto& k = j["keyOverride"];
-            if (!k.is_object() || !k.contains("tonic") || !k["tonic"].is_number_integer() || !k.contains("minor") || !k["minor"].is_boolean())
+            if (!k.is_object() || !k.contains("tonic") || !k.contains("minor") || !k["minor"].is_boolean())
                 return bad("keyOverride");
-            d.overrides.keyActive = true; d.overrides.tonic = k["tonic"].get<int>(); d.overrides.keyMinor = k["minor"].get<bool>();
+            checkKeys(k, {"tonic", "minor"}, "key override", w);
+            d.overrides.tonic = static_cast<int>(getI(k, "tonic", 0, 11, 0));
+            d.overrides.keyMinor = k["minor"].get<bool>();
+            d.overrides.keyActive = true;
         }
 
         if (auto* a = getArr(j, "scenes", Limits::kMaxScenes, "scenes")) for (const auto& e : *a) {
@@ -681,8 +706,7 @@ Result<ParsedShow> showFromJson(const std::string& text) {
             d.journal.push_back(std::move(je));
         }
         if (const json* m = find(j, "metadata")) {
-            if (!m->is_object()) fail("metadata must be an object");
-            scanExecutable(*m, 0);
+            if (auto st = validateMetadata(*m); !st.ok()) return st.error();
             std::string dumped = m->dump();
             if (dumped.size() > PersistLimits::kMaxMetadataBytes) fail("metadata too large", ErrorCategory::ResourceExhausted);
             out.extras.metadataJson = std::move(dumped);

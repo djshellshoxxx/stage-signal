@@ -1,7 +1,22 @@
 #include "ss/persist/fs.hpp"
+#include "ss/base/utf8.hpp"
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
+#if defined(_WIN32)
+#include <io.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#if defined(__APPLE__) || defined(__linux__)
+#include <fcntl.h>
+#endif
+#if defined(__linux__)
+#include <linux/fs.h>
+#include <sys/syscall.h>
+#endif
+#endif
 #include <filesystem>
 #include <fstream>
 #include <system_error>
@@ -30,6 +45,8 @@ Error ioError(const std::error_code& ec) {
     if (ec == std::errc::no_such_file_or_directory) return makeError(ErrorCategory::InvalidArgument, "file not found", Recoverability::OperatorAction);
     return makeError(ErrorCategory::InternalFault, "filesystem error", Recoverability::Retryable);
 }
+Error occupiedDestination() { return makeError(ErrorCategory::InvalidArgument, "destination already occupied"); }
+bool validFileName(const std::string& path) { return !path.empty() && path.find('\0') == std::string::npos && utf8::isValid(path); }
 fsys::path toPath(const std::string& p) { return fsys::u8path(p); }
 }  // namespace
 
@@ -61,11 +78,82 @@ Status StdFileSystem::writeFile(const std::string& path, const std::string& data
     return okStatus();
 }
 
+Result<bool> StdFileSystem::writeNewFile(const std::string& path, const std::string& data, bool flush) {
+    if (!validFileName(path)) return makeError(ErrorCategory::InvalidArgument, "invalid file name");
+    // The C11 x modifier makes creation exclusive in the same open that obtains our write handle.
+#if defined(_WIN32)
+    const auto nativePath = toPath(path);
+    std::FILE* file = nullptr;
+    const int openError = _wfopen_s(&file, nativePath.c_str(), L"wbxN");
+#else
+    std::FILE* file = std::fopen(path.c_str(), "wbx");
+    const int openError = errno;
+#endif
+    if (!file) {
+        if (openError == EEXIST) return false;
+        return ioError(std::error_code(openError, std::generic_category()));
+    }
+    int failure = 0;
+    if (std::fwrite(data.data(), 1, data.size(), file) != data.size() || std::fflush(file) != 0) failure = errno ? errno : EIO;
+    if (!failure && flush) {
+#if defined(_WIN32)
+        if (_commit(_fileno(file)) != 0) failure = errno;
+#else
+        const int fd = fileno(file);
+#if defined(__APPLE__)
+        if (::fcntl(fd, F_FULLFSYNC) != 0 && ::fsync(fd) != 0) failure = errno;
+#else
+        if (::fsync(fd) != 0) failure = errno;
+#endif
+#endif
+    }
+    if (std::fclose(file) != 0 && !failure) failure = errno ? errno : EIO;
+    if (failure) {
+        remove(path); // best effort only after exclusive creation succeeded
+        return ioError(std::error_code(failure, std::generic_category()));
+    }
+    return true;
+}
+
 Status StdFileSystem::rename(const std::string& from, const std::string& to) {
     std::error_code ec;
     fsys::rename(toPath(from), toPath(to), ec);
     if (ec) return ioError(ec);
     return okStatus();
+}
+
+Status StdFileSystem::publishNewFile(const std::string& staged, const std::string& destination) {
+    if (!validFileName(staged) || !validFileName(destination)) return makeError(ErrorCategory::InvalidArgument, "invalid file name");
+#if defined(_WIN32)
+    const auto source = toPath(staged);
+    const auto target = toPath(destination);
+    if (::MoveFileExW(source.c_str(), target.c_str(), 0)) return okStatus();
+    const auto error = ::GetLastError();
+    if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) return occupiedDestination();
+    return ioError(std::error_code(static_cast<int>(error), std::system_category()));
+#else
+#if (defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE)) || (defined(__APPLE__) && defined(RENAME_EXCL))
+#if defined(__APPLE__)
+    if (::renamex_np(staged.c_str(), destination.c_str(), RENAME_EXCL) == 0) return okStatus();
+#else
+    if (::syscall(SYS_renameat2, AT_FDCWD, staged.c_str(), AT_FDCWD, destination.c_str(), RENAME_NOREPLACE) == 0) return okStatus();
+#endif
+    const int error = errno;
+    if (error == EEXIST) return occupiedDestination();
+    if (error != ENOSYS && error != EINVAL && error != EOPNOTSUPP && error != ENOTSUP)
+        return ioError(std::error_code(error, std::generic_category()));
+#endif
+    // A filesystem without exclusive rename can still publish the complete inode under a new name.
+    if (::link(staged.c_str(), destination.c_str()) != 0) {
+        const int linkError = errno;
+        if (linkError == EEXIST) return occupiedDestination();
+        if (linkError == EOPNOTSUPP || linkError == ENOTSUP || linkError == ENOSYS)
+            return makeError(ErrorCategory::UnsupportedCapability, "exclusive file publication is unavailable");
+        return ioError(std::error_code(linkError, std::generic_category()));
+    }
+    ::unlink(staged.c_str()); // The destination is committed even if the owned stage cannot be removed.
+    return okStatus();
+#endif
 }
 
 Status StdFileSystem::remove(const std::string& path) {
@@ -142,6 +230,21 @@ Status MemFileSystem::writeFile(const std::string& path, const std::string& data
     return okStatus();
 }
 
+Result<bool> MemFileSystem::writeNewFile(const std::string& path, const std::string& data, bool flush) {
+    if (crashed_) return crashedError();
+    if (!validFileName(path)) return makeError(ErrorCategory::InvalidArgument, "invalid file name");
+    if (files_.count(path) || dirs_.count(path)) return false;
+    const auto st = writeFile(path, data, flush);
+    if (!st.ok()) {
+        if (!crashed_) {
+            files_.erase(path);
+            unflushed_.erase(path);
+        }
+        return st.error();
+    }
+    return true;
+}
+
 Status MemFileSystem::rename(const std::string& from, const std::string& to) {
     if (crashed_) return crashedError();
     ++ops_;
@@ -159,6 +262,13 @@ Status MemFileSystem::rename(const std::string& from, const std::string& to) {
     unflushed_.erase(to);
     if (dirty) unflushed_.insert(to);
     return okStatus();
+}
+
+Status MemFileSystem::publishNewFile(const std::string& staged, const std::string& destination) {
+    if (!validFileName(staged) || !validFileName(destination)) return makeError(ErrorCategory::InvalidArgument, "invalid file name");
+    if (crashed_) return crashedError();
+    if (files_.count(destination) || dirs_.count(destination)) return occupiedDestination();
+    return rename(staged, destination);
 }
 
 Status MemFileSystem::remove(const std::string& path) {

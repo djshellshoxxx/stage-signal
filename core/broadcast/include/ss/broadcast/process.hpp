@@ -76,6 +76,7 @@ struct FakeProcessData {
     int code = 0, stopRequests = 0, kills = 0;
     std::vector<std::string> argv;
     std::string progressOut, stderrOut;
+    std::string startError = "cannot start ffmpeg";
     void emitProgress(std::uint64_t totalSize, std::uint64_t outTimeUs, std::uint64_t drops = 0) {
         progressOut += "frame=1\ntotal_size=" + std::to_string(totalSize) + "\nout_time_us=" + std::to_string(outTimeUs) +
                        "\ndrop_frames=" + std::to_string(drops) + "\nprogress=continue\n";
@@ -87,7 +88,7 @@ class FakeProcess final : public IProcess {
 public:
     explicit FakeProcess(std::shared_ptr<FakeProcessData> d) : d_(std::move(d)) {}
     Status start(const std::vector<std::string>& a) override {
-        if (d_->failStart) return makeError(ErrorCategory::TransportFailure, "cannot start ffmpeg", Recoverability::OperatorAction);
+        if (d_->failStart) return makeError(ErrorCategory::TransportFailure, d_->startError, Recoverability::OperatorAction);
         d_->argv = a; d_->started = true; d_->alive = true; return okStatus();
     }
     bool running() override { return d_->started && d_->alive; }
@@ -105,6 +106,7 @@ public:
     std::unique_ptr<IProcess> create() override {
         auto d = std::make_shared<FakeProcessData>();
         d->failStart = nextFailsToStart; d->exitOnStop = nextExitOnStop;
+        d->startError = startError;
         nextFailsToStart = false;
         created.push_back(d);
         return std::make_unique<FakeProcess>(d);
@@ -112,6 +114,7 @@ public:
     std::shared_ptr<FakeProcessData> last() const { return created.empty() ? nullptr : created.back(); }
     std::vector<std::shared_ptr<FakeProcessData>> created;
     bool nextFailsToStart = false, nextExitOnStop = true;
+    std::string startError = "cannot start ffmpeg";
 };
 
 }  // namespace ss::broadcast

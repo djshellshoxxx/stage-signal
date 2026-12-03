@@ -46,6 +46,7 @@ Format per item: what is not done or not proven, why, what it means for the user
 | P-11 | MP4 recordings are not crash-safe; Matroska or fragmented MP4 are the defaults | app-adapters 8.5 |
 | P-12 | MIDI 2.0 and Windows MIDI Services are not supported in v1 | research-deferred |
 | P-13 | WHIP, projectM, NDI-like transports, silhouettes and similar items are research only | research-deferred |
+| P-14 | Processed-audio sample indices/timestamps now compensate dynamics delay, but FFmpeg raw-pipe recording/broadcast does not consume per-block PTS. Stopping can leave up to one processing delay of audio undelivered; no end-to-end sync qualification is claimed | dynamics spec; HANDOFF |
 
 ## 4. Safety and privacy
 
@@ -85,3 +86,10 @@ Windows-only wxWidgets shell (original v0.1 plan), mobile, web control surface, 
 - Window bounds and weak display geometry hints persist; outputs require explicit display reconfirmation and never auto-open from ambiguous identity. Native identity now resolves Windows monitor device paths, macOS display UUIDs and Linux XRandR EDID hashes. Duplicate identities across connectors and ambiguous geometry are refused. Mixed-DPI matching, real identical monitors and hardware hotplug remain unqualified; outputs still require explicit reopening.
 - New tests prove emergency composed black frames while CONTROL is blocked and no owned TCP/UDP sockets during ten seconds of native Linux idle. Full-callback timing, long-duration and cross-platform network qualification remain open. Real plugin-host validation is recorded separately against the exact tested bundle; an earlier bundle pass does not qualify changed binaries. Hardware/corpus/accessibility/soak gates are distinct from implementation gaps.
 - Serial USB-DMX remains an explicitly unsupported optional capability. The current normative adapter scope makes serial optional; Art-Net and sACN remain the implemented lighting transports.
+
+## Additional hardening limits (2 December 2026)
+
+- Persistence now refuses unreadable/newer primary files and malformed or inconsistent imported data. Temporary saves, WAV segments and journals use exclusive creation; writable-folder probes and atomic restore publication preserve occupied files and links. Readback and cleanup still assume a trusted parent directory. Interruption-safe backup rotation, cleanup-error reporting and directory-entry durability remain open. Restore can repeatedly propose a dangling-symlink name, and POSIX fallback cleanup may leave its stage. Save temp names use a bounded 16-candidate search and are not automatically removed when occupied. Network-filesystem ambiguity and power-loss durability remain unqualified.
+- Text clear respects the selected logical output, and pending renderer updates are retained independently per configured output. Draft/preview controls remain incomplete, including placement and size. MediaWorker's loaded-item count still aggregates text expiry rather than tracking each output's published text.
+- Broadcast diagnostics redact supported URL, token and authorization formats across arbitrary process-read boundaries. Lines over 16 KiB are omitted before publication and may therefore produce only a generic exit-code error. Pattern matching cannot recognize arbitrary unlabelled secret text from an encoder. P-10 process-argument exposure remains unresolved.
+- Current automated test and integration evidence is in HANDOFF and the linked PR checks. Historical counts above describe their original runs; they do not qualify current binaries or physical hardware.

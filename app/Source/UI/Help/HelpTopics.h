@@ -74,8 +74,8 @@ inline std::vector<Topic> topics(const palette::KeyMap& keymap) {
          "cause."},
         {"About",
          std::string("StageSignal ") + SS_APP_VERSION + "\n"
-         "StageSignal is free software under AGPL-3.0-or-later. The source code is at "
-         "https://github.com/djshellshoxxx/stage-signal. Font and asset licences are in the assets folder."},
+         "This build uses JUCE under a commercial license. The StageSignal repository grants no project source license.\n"
+         "Project information and third-party notices are at https://github.com/djshellshoxxx/stage-signal."},
     };
 }
 

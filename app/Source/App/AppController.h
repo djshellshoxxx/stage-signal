@@ -151,7 +151,7 @@ private:
     void shellPushMediaConfig();                                      // builds MediaConfig from settings/prefs, hands it to the worker
     void controlAdapt(ss::Ns now);
     void shellMessageTick();
-    void shellPushAudiencePolicies();                                 // router policy per visual output -> render host (REQ-A09/S05)
+    void shellPushAudiencePolicies(const ss::show::ShowSnapshot* snapshot = nullptr); // router policy -> render host (REQ-A09/S05)
     void shellMusicTick(const ss::show::ShowSnapshot& snap, const ss::FeatureSnapshot& f, ss::Ns now);
     void drainActions();
     ss::ActionResult dispatch(const ss::Action& a);
@@ -175,6 +175,7 @@ private:
     UiModel ui_;
     AudioIngress ingress_;
     ss::show::ShowEngine show_;
+    std::mutex showLoadMutex_;                         // IO load/reconfigure and CONTROL tick commit one coherent show
     LatestShared<ss::show::ShowSnapshot> showSnap_;
     ss::LatestMailbox<ss::ShowSnapshotLite> showLite_;
     LatestShared<SceneTable> sceneTable_;

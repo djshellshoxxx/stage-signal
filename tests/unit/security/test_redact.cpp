@@ -110,3 +110,34 @@ TEST_CASE("REQ-B03: sanitizeForLog strips control characters, bad UTF-8 and trun
     CHECK(sanitizeForLog(snow, 4) == "\xE2\x98\x83");
     CHECK(sanitizeForLog("password=hunter2 /home/bob/x", 256) == "password=<redacted> /home/<user>/x");
 }
+
+TEST_CASE("REQ-B03: authorization credentials accept horizontal whitespace") {
+    for (const std::string space : {" ", "  ", "\t", " \t "}) {
+        const std::string token = "sample123";
+        for (const std::string scheme : {"Bearer", "Basic"}) {
+            const auto safe = redactText("Authorization: " + scheme + space + token + "\nnext");
+            CHECK(safe == "Authorization: <redacted>\nnext");
+            CHECK(redactText(safe) == safe);
+        }
+        CHECK(redactText("using Bearer" + space + token + " now") ==
+              "using Bearer" + space + "<redacted> now");
+    }
+}
+
+TEST_CASE("REQ-B03: authorization headers redact their whole field value and preserve other lines") {
+    const auto text = "Authorization: Digest realm=\"example\", response=\"sample\"\r\n"
+                      "Proxy-Authorization:\tCustom first second\n"
+                      "X-Note: retained\rAuthorization: <redacted> extra\rDone";
+    const auto safe = redact(text);
+    CHECK(safe.text == "Authorization: <redacted>\r\nProxy-Authorization:\t<redacted>\n"
+                       "X-Note: retained\rAuthorization: <redacted>\rDone");
+    CHECK(safe.replacements == 3);
+    CHECK(redact(safe.text).replacements == 0);
+}
+
+TEST_CASE("REQ-B03: quoted authorization fields preserve sibling values and escaped quotes") {
+    const std::string text = R"({"authorization": "Digest realm=\"demo\", response=\"sample\"", "Proxy-Authorization": "Custom a b", "note": "keep"})";
+    CHECK(redactText(text) == R"({"authorization": "<redacted>", "Proxy-Authorization": "<redacted>", "note": "keep"})");
+    CHECK(redactText("authorization=abc rate=120") == "authorization=<redacted> rate=120");
+    CHECK(redactText("Authorization status: pending") == "Authorization status: pending");
+}

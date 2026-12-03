@@ -91,6 +91,7 @@ struct OutputState {
     std::uint64_t sceneSeed = 0;
     model::SceneParams params;           // effective params after strobe stripping
     bool strobeStripped = false;         // true when strobe content/effect was removed or must be suppressed
+    bool showBpmKey = false;             // saved per logical output, including duplicate outputs (REQ-A09)
 };
 
 struct LookSlot {

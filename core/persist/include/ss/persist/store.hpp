@@ -31,11 +31,11 @@ struct EnvelopeInfo {
 };
 
 std::string makeEnvelope(const std::string& jsonText, const std::string& kind, std::int64_t savedWallUnixMs);
-// Verifies length and checksum. Raw JSON (first byte '{') passes with hasEnvelope=false.
+// Verifies length and checksum. Raw JSON objects pass with hasEnvelope=false.
 Result<std::string> openEnvelope(const std::string& fileBytes, EnvelopeInfo* info = nullptr);
 
-// Write `content` to `path` via `<path>.tmp`: flush, read back and compare checksum, then rename over `path`.
-// On any failure the temp file is removed (best effort) and `path` is untouched.
+// Exclusively create a sibling temp, flush, verify the bytes, then rename over the destination.
+// On failure, preserve existing entries and clean up our own temp where possible.
 Status atomicWriteFile(IFileSystem& fs, const std::string& path, const std::string& content);
 
 enum class LoadSource : std::uint8_t { Primary, Backup1, Backup2, Backup3 };
@@ -54,13 +54,15 @@ public:
     ShowStore(IFileSystem& fs, const IClock& clock, std::string path);
 
     Status save(const model::ShowDocument& doc, const JsonWriteOptions& opt = JsonWriteOptions{});
+    // Restore creates a verified new copy while preserving existing leaves and sidecars.
+    Status saveNewCopy(const model::ShowDocument& doc, const JsonWriteOptions& opt);
     // Autosave target: atomic, own file, never touches the user's file or its backups.
     Status writeRecovery(const model::ShowDocument& doc, const JsonWriteOptions& opt = JsonWriteOptions{});
     // Primary first, then newest valid backup. A primary from a newer format is reported, never skipped.
     Result<LoadedShow> load(const MigrationRegistry* migrations = nullptr);
     Result<LoadedShow> loadFile(const std::string& path, const MigrationRegistry* migrations = nullptr);
 
-    void removeStaleTemps();
+    void removeStaleTemps();  // explicit maintenance for legacy .tmp names, in a trusted idle directory only
 
     const std::string& path() const { return path_; }
     std::string backupPath(int n) const { return path_ + ".bak" + std::to_string(n); }
@@ -70,6 +72,7 @@ public:
     const IClock& clock() const { return clock_; }
 
 private:
+    Result<std::string> writeVerifiedTemp(const std::string& json);
     Status rotateBackups(const std::string& previousBytes);
     IFileSystem& fs_;
     const IClock& clock_;

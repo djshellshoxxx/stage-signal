@@ -118,6 +118,8 @@ private:
     void handleFailure(const Failure& f);
     void scheduleReconnect();
     void pollProcess();
+    void appendStderr(const std::string& text, bool atExit = false);
+    void finishStderrLine();
     void finishStop();
     bool outageExpired() const;
 
@@ -138,7 +140,9 @@ private:
     PublicationFacts facts_;
     std::unique_ptr<IProcess> proc_;
     ProgressParser parser_;
-    std::string stderrTail_;
+    std::string stderrTail_;                 // completed, redacted lines only
+    std::string pendingStderrLine_;          // bounded private scratch for partial reads
+    bool discardStderrLine_ = false;
 
     Ns stateSince_ = 0, outageStart_ = -1, nextAttemptAt_ = 0, stopDeadline_ = 0, liveSince_ = -1;
     Ns lastGrowthAt_ = 0, lastSampleAt_ = -1;

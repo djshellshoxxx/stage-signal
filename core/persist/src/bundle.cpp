@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <map>
+#include <unordered_set>
 #include "nlohmann/json.hpp"
 #include "ss/base/sha256.hpp"
 #include "ss/security/redact.hpp"
@@ -9,6 +10,17 @@
 namespace ss::persist {
 using json = nlohmann::json;
 namespace {
+
+constexpr std::size_t kMaxManifestBytes = 1u << 20;
+constexpr std::uint64_t kMaxMediaMemberBytes = 1ull << 30;
+
+bool isLowerHex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+bool isUnsignedWithin(const json& value, std::uint64_t max) {
+    return value.is_number_unsigned() && value.get<std::uint64_t>() <= max;
+}
 
 Error bad(const std::string& why) { return makeError(ErrorCategory::InvalidArgument, "bundle invalid: " + why); }
 
@@ -28,7 +40,7 @@ security::ArchiveLimits bundleLimits() {
     security::ArchiveLimits l;
     l.maxEntries = model::Limits::kMaxArchiveEntries;
     l.maxTotalUncompressed = model::Limits::kMaxDecompressedBytes;
-    l.maxEntryUncompressed = 1ull << 30;
+    l.maxEntryUncompressed = kMaxMediaMemberBytes;
     return l;
 }
 
@@ -64,6 +76,7 @@ Result<BundlePlan> planBundle(const model::ShowDocument& src, const BundleChoice
         const bool want = choices.includeAllMedia || choices.includeMedia.count(m.id) != 0;
         const bool available = !m.relativePath.empty();
         if (want && available) {
+            if (m.byteSize > kMaxMediaMemberBytes) return makeError(ErrorCategory::ResourceExhausted, "bundle media exceeds the per-member size limit");
             const std::string path = mediaMemberPath(m);
             m.relativePath = path;
             auto it = media.find(path);
@@ -71,6 +84,14 @@ Result<BundlePlan> planBundle(const model::ShowDocument& src, const BundleChoice
                 BundleMember bm;
                 bm.path = path; bm.kind = MemberKind::Media; bm.size = m.byteSize; bm.sha256 = m.sha256; bm.mediaId = m.id;
                 media.emplace(path, std::move(bm));
+            } else if (m.byteSize != 0) {
+                auto& member = it->second;
+                if (member.size != 0 && member.size != m.byteSize)
+                    return bad("identical media references have different sizes");
+                if (member.size == 0) {
+                    member.size = m.byteSize;
+                    member.mediaId = m.id;
+                }
             }
             if (m.flashRisk) plan.warnings.push_back("media " + std::to_string(m.id) + " is flagged as flash risk");
         } else {
@@ -109,7 +130,9 @@ Result<BundlePlan> planBundle(const model::ShowDocument& src, const BundleChoice
     man["excludedMedia"] = plan.excludedMedia;
     BundleMember manifest;
     manifest.path = "manifest.json"; manifest.kind = MemberKind::Manifest; manifest.content = man.dump();
-    manifest.size = manifest.content.size(); manifest.sha256 = Sha256::hashHex(manifest.content);
+    manifest.size = manifest.content.size();
+    if (manifest.size > kMaxManifestBytes) return makeError(ErrorCategory::ResourceExhausted, "manifest too large");
+    manifest.sha256 = Sha256::hashHex(manifest.content);
     total += manifest.size;
     if (media.size() + 2 > model::Limits::kMaxArchiveEntries) return makeError(ErrorCategory::ResourceExhausted, "bundle has too many members");
     if (total > model::Limits::kMaxDecompressedBytes) return makeError(ErrorCategory::ResourceExhausted, "bundle larger than the 2 GiB export limit");
@@ -133,10 +156,7 @@ bool isAllowedBundlePath(const std::string& p) {
     const std::string leaf = p.substr(6);
     const auto dot = leaf.find('.');
     if (dot != 64 || leaf.find('/') != std::string::npos) return false;
-    for (std::size_t i = 0; i < 64; ++i) {
-        const char c = leaf[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
+    if (!std::all_of(leaf.begin(), leaf.begin() + 64, isLowerHex)) return false;
     return allowedExt(leaf.substr(65));
 }
 
@@ -152,7 +172,7 @@ Result<std::vector<security::ValidatedEntry>> validateBundleListing(const std::v
             haveShow = true;
         } else if (e.path == "manifest.json") {
             if (e.isDirectory) return bad("manifest.json is a directory");
-            if (e.uncompressedSize > (1u << 20)) return makeError(ErrorCategory::ResourceExhausted, "manifest.json too large");
+            if (e.uncompressedSize > kMaxManifestBytes) return makeError(ErrorCategory::ResourceExhausted, "manifest.json too large");
             haveManifest = true;
         } else if (e.path == "media") {
             if (!e.isDirectory) return bad("media must be a directory");
@@ -165,28 +185,51 @@ Result<std::vector<security::ValidatedEntry>> validateBundleListing(const std::v
 }
 
 Result<BundleManifest> parseManifest(const std::string& text) {
-    if (text.size() > (1u << 20)) return makeError(ErrorCategory::ResourceExhausted, "manifest too large");
+    if (text.size() > kMaxManifestBytes) return makeError(ErrorCategory::ResourceExhausted, "manifest too large");
+    if (text.find('\0') != std::string::npos) return makeError(ErrorCategory::DecodeFailure, "manifest contains a NUL byte");
     json j = json::parse(text, nullptr, false);
     if (j.is_discarded() || !j.is_object()) return makeError(ErrorCategory::DecodeFailure, "manifest is not valid JSON");
     BundleManifest m;
     try {
         if (j.value("format", std::string()) != kBundleFormatTag) return bad("not a StageSignal bundle");
-        m.bundleVersion = j.at("bundleVersion").get<std::uint32_t>();
-        if (m.bundleVersion != kBundleVersion)
+        const auto& version = j.at("bundleVersion");
+        if (!version.is_number_unsigned()) return bad("manifest version type");
+        if (version.get<std::uint64_t>() != kBundleVersion)
             return makeError(ErrorCategory::SchemaUnsupported, "bundle version not supported", Recoverability::OperatorAction);
+        m.bundleVersion = kBundleVersion;
         const json& s = j.at("show");
         m.showUuid = s.value("uuid", std::string()); m.showName = security::sanitizeForLog(s.value("name", std::string()), 256);
-        m.schema.major = s.at("schema").at("major").get<std::uint32_t>(); m.schema.minor = s.at("schema").at("minor").get<std::uint32_t>();
+        const auto& schema = s.at("schema");
+        const auto& major = schema.at("major");
+        const auto& minor = schema.at("minor");
+        if (!isUnsignedWithin(major, UINT32_MAX) || !isUnsignedWithin(minor, UINT32_MAX)) return bad("manifest show schema");
+        m.schema.major = major.get<std::uint32_t>(); m.schema.minor = minor.get<std::uint32_t>();
         const json& arr = j.at("members");
         if (!arr.is_array() || arr.size() > model::Limits::kMaxArchiveEntries) return makeError(ErrorCategory::ResourceExhausted, "manifest member count");
+        std::unordered_set<std::string> paths;
         for (const auto& e : arr) {
             BundleManifestEntry me;
             me.path = e.at("path").get<std::string>(); me.kind = e.at("kind").get<std::string>();
-            me.size = e.at("size").get<std::uint64_t>(); me.sha256 = e.at("sha256").get<std::string>();
-            if (!security::canonicalMemberPath(me.path).ok() || !isAllowedBundlePath(me.path) || me.sha256.size() != 64) return bad("manifest member");
+            me.sha256 = e.at("sha256").get<std::string>();
+            const bool show = me.path == "show.json";
+            if (!show && (me.path.compare(0, 6, "media/") != 0 || !isAllowedBundlePath(me.path))) return bad("manifest member path");
+            if (!paths.insert(me.path).second) return bad("duplicate manifest member");
+            if (me.kind != (show ? "show" : "media")) return bad("manifest member kind");
+            if (me.sha256.size() != 64 || !std::all_of(me.sha256.begin(), me.sha256.end(), isLowerHex) ||
+                (!show && me.path.compare(6, 64, me.sha256) != 0)) return bad("manifest member hash");
+            const auto& size = e.at("size");
+            if (!isUnsignedWithin(size, show ? model::Limits::kMaxJsonBytes : kMaxMediaMemberBytes)) return bad("manifest member size");
+            me.size = size.get<std::uint64_t>();
             m.members.push_back(std::move(me));
         }
-        if (j.contains("excludedMedia")) for (const auto& x : j.at("excludedMedia")) m.excludedMedia.push_back(x.get<std::uint32_t>());
+        if (j.contains("excludedMedia")) {
+            const auto& excluded = j.at("excludedMedia");
+            if (!excluded.is_array() || excluded.size() > PersistLimits::kMaxMedia) return bad("excluded media list");
+            for (const auto& x : excluded) {
+                if (!isUnsignedWithin(x, UINT32_MAX)) return bad("excluded media id");
+                m.excludedMedia.push_back(x.get<std::uint32_t>());
+            }
+        }
     } catch (const std::exception&) {
         return makeError(ErrorCategory::DecodeFailure, "manifest is malformed");
     }
@@ -203,9 +246,14 @@ Status checkMemberAgainstManifest(const BundleManifest& m, const std::string& pa
 }
 
 Result<ParsedShow> importBundleShow(const std::string& showJson, const BundleManifest& manifest) {
+    if (showJson.size() > model::Limits::kMaxJsonBytes)
+        return makeError(ErrorCategory::ResourceExhausted, "show.json larger than 8 MiB limit");
+    if (auto st = checkMemberAgainstManifest(manifest, "show.json", showJson.size(), Sha256::hashHex(showJson)); !st.ok()) return st.error();
     auto parsed = showFromJson(showJson);
     if (!parsed) return parsed.error();
-    if (!manifest.showUuid.empty() && parsed.value().doc.uuid != manifest.showUuid) return bad("show.json does not match manifest");
+    const auto& doc = parsed.value().doc;
+    if ((!manifest.showUuid.empty() && doc.uuid != manifest.showUuid) ||
+        doc.schemaMajor != manifest.schema.major || doc.schemaMinor != manifest.schema.minor) return bad("show.json does not match manifest");
     for (const auto& m : parsed.value().doc.media) {
         if (m.relativePath.empty()) {
             parsed.value().warnings.push_back("media " + std::to_string(m.id) + " was not included in the bundle");
@@ -213,7 +261,8 @@ Result<ParsedShow> importBundleShow(const std::string& showJson, const BundleMan
         }
         if (m.relativePath != mediaMemberPath(m)) return bad("media reference does not point at its content-addressed member");
         const auto* e = manifest.find(m.relativePath);
-        if (!e || e->sha256 != m.sha256) return bad("media reference missing from manifest");
+        if (!e || e->kind != "media" || e->sha256 != m.sha256) return bad("media reference missing from manifest");
+        if (m.byteSize != 0 && m.byteSize != e->size) return bad("media size differs from the manifest");
     }
     return parsed;
 }

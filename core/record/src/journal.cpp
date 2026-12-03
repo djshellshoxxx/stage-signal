@@ -1,6 +1,9 @@
 #include "ss/record/journal.hpp"
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cstdio>
+#include <filesystem>
 #include <map>
 #include <sstream>
 #ifdef _WIN32
@@ -9,22 +12,22 @@
 #include <unistd.h>
 #endif
 #include "nlohmann/json.hpp"
+#include "ss/base/utf8.hpp"
 #include "ss/record/wav.hpp"
 
 namespace ss::record {
 using json = nlohmann::json;
 
 std::uint32_t crc32(const void* data, std::size_t n) {
-    static std::uint32_t table[256];
-    static bool init = false;
-    if (!init) {                       // benign race: identical values are written
-        for (std::uint32_t i = 0; i < 256; ++i) {
+    static constexpr auto table = [] {
+        std::array<std::uint32_t, 256> values{};
+        for (std::uint32_t i = 0; i < values.size(); ++i) {
             std::uint32_t c = i;
             for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            table[i] = c;
+            values[i] = c;
         }
-        init = true;
-    }
+        return values;
+    }();
     std::uint32_t c = 0xFFFFFFFFu;
     const auto* p = static_cast<const std::uint8_t*>(data);
     for (std::size_t i = 0; i < n; ++i) c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
@@ -35,8 +38,23 @@ std::uint32_t crc32(const void* data, std::size_t n) {
 FileJournalSink::~FileJournalSink() { close(); }
 Status FileJournalSink::open(const std::string& path) {
     close();
-    file_ = std::fopen(path.c_str(), "ab");
-    if (!file_) return makeError(ErrorCategory::PermissionDenied, "cannot open the session journal", Recoverability::OperatorAction);
+    if (path.empty() || path.find('\0') != std::string::npos || !utf8::isValid(path))
+        return makeError(ErrorCategory::InvalidArgument, "invalid session journal path");
+    // The C11 x modifier reserves a new file in the operation that opens the stream.
+#ifdef _WIN32
+    const auto nativePath = std::filesystem::u8path(path);
+    FILE* file = nullptr;
+    const int error = _wfopen_s(&file, nativePath.c_str(), L"wbxN");
+#else
+    FILE* file = std::fopen(path.c_str(), "wbx");
+    const int error = errno;
+#endif
+    if (!file) {
+        if (error == EEXIST) return makeError(ErrorCategory::InvalidArgument, "session journal already exists");
+        if (error == ENOSPC) return makeError(ErrorCategory::DiskFull, "cannot create the session journal: disk full");
+        return makeError(ErrorCategory::PermissionDenied, "cannot create the session journal");
+    }
+    file_ = file;
     return okStatus();
 }
 Status FileJournalSink::appendLine(const std::string& line) {
@@ -46,10 +64,15 @@ Status FileJournalSink::appendLine(const std::string& line) {
     if (std::fwrite(l.data(), 1, l.size(), f) != l.size() || std::fflush(f) != 0)
         return makeError(ErrorCategory::DiskFull, "journal write failed", Recoverability::OperatorAction);
 #ifdef _WIN32
-    (void)_commit(_fileno(f));
+    const int synced = _commit(_fileno(f));
 #else
-    (void)fsync(fileno(f));
+    const int synced = fsync(fileno(f));
 #endif
+    if (synced != 0) {
+        const int error = errno;
+        return makeError(error == ENOSPC ? ErrorCategory::DiskFull : ErrorCategory::TransportFailure,
+                         "could not sync the session journal to stable storage");
+    }
     return okStatus();
 }
 void FileJournalSink::close() {
@@ -109,8 +132,9 @@ ParsedJournal parseJournal(const std::string& text) {
         lastBad = true;
         // "SSJ1 " + 8 hex + " " + json
         if (line.size() < 15 || line.compare(0, 5, "SSJ1 ") != 0 || line[13] != ' ') { ++out.corruptLines; continue; }
+        const std::string checksum = line.substr(5, 8);
         char* endp = nullptr;
-        const unsigned long want = std::strtoul(line.substr(5, 8).c_str(), &endp, 16);
+        const unsigned long want = std::strtoul(checksum.c_str(), &endp, 16);
         const std::string body = line.substr(14);
         if (*endp != '\0' || static_cast<std::uint32_t>(want) != crc32(body.data(), body.size())) { ++out.corruptLines; continue; }
         json j = json::parse(body, nullptr, false);

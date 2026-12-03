@@ -1,6 +1,25 @@
 #include "ss/persist/session.hpp"
 
+#include <charconv>
+
 namespace ss::persist {
+namespace {
+constexpr int kMaxRestoredCopies = 999;
+
+std::string restoredCopyPath(const std::string& prefix, int number) {
+    return number == 1 ? prefix : prefix + "-" + std::to_string(number);
+}
+
+bool isRestoredCopyPath(const std::string& prefix, const std::string& path) {
+    if (path == prefix) return true;
+    if (path.compare(0, prefix.size() + 1, prefix + "-") != 0) return false;
+    const char* const end = path.data() + path.size();
+    int number = 0;
+    const auto parsed = std::from_chars(path.data() + prefix.size() + 1, end, number);
+    return parsed.ec == std::errc{} && parsed.ptr == end && number >= 2 && number <= kMaxRestoredCopies &&
+        path == restoredCopyPath(prefix, number);
+}
+}  // namespace
 
 void AutosaveController::noteChange() {
     if (!dirty_) { dirty_ = true; deadline_ = clock_.nowMonotonic() + debounce_; }
@@ -31,7 +50,7 @@ Result<std::optional<RestoreProposal>> ShowSession::detectRecovery() {
     if (!bytes) return std::optional<RestoreProposal>{};
     EnvelopeInfo info;
     auto body = openEnvelope(bytes.value(), &info);
-    if (!body || !info.hasEnvelope) return std::optional<RestoreProposal>{};          // torn autosave: ignore, saved file stays authoritative
+    if (!body || !info.hasEnvelope || info.kind != "autosave") return std::optional<RestoreProposal>{};          // torn autosave: ignore, saved file stays authoritative
     auto parsed = showFromJson(body.value());
     if (!parsed) return std::optional<RestoreProposal>{};
 
@@ -47,20 +66,28 @@ Result<std::optional<RestoreProposal>> ShowSession::detectRecovery() {
     p.newerThanSavedFile = p.savedWallUnixMs == 0 || p.recoveryWallUnixMs > p.savedWallUnixMs;
     // An explicit save removes the recovery file, so a leftover is either newer work or a crash artefact.
     if (!p.newerThanSavedFile && !locked) return std::optional<RestoreProposal>{};
-    for (int n = 1; n < 1000; ++n) {
-        p.restoredCopyPath = store_.path() + ".restored" + (n > 1 ? "-" + std::to_string(n) : std::string());
-        if (!fs.exists(p.restoredCopyPath)) break;
+    const std::string prefix = store_.path() + ".restored";
+    for (int n = 1; n <= kMaxRestoredCopies; ++n) {
+        auto candidate = restoredCopyPath(prefix, n);
+        if (!fs.exists(candidate)) {
+            p.restoredCopyPath = std::move(candidate);
+            break;
+        }
     }
+    if (p.restoredCopyPath.empty())
+        return makeError(ErrorCategory::ResourceExhausted, "no unused restore copy path");
     p.doc = std::move(parsed.value().doc);
     p.extras = std::move(parsed.value().extras);
     return std::optional<RestoreProposal>{std::move(p)};
 }
 
 Result<ParsedShow> ShowSession::acceptRestore(const RestoreProposal& p) {
+    if (!isRestoredCopyPath(store_.path() + ".restored", p.restoredCopyPath) || store_.fs().exists(p.restoredCopyPath))
+        return makeError(ErrorCategory::InvalidArgument, "restore copy path unavailable");
     ShowStore copy(store_.fs(), store_.clock(), p.restoredCopyPath);
     JsonWriteOptions opt;
     opt.extras = p.extras;
-    if (auto st = copy.save(p.doc, opt); !st.ok()) return st.error();
+    if (auto st = copy.saveNewCopy(p.doc, opt); !st.ok()) return st.error();
     store_.fs().remove(store_.recoveryPath());
     store_.fs().remove(store_.sessionLockPath());
     ParsedShow out;

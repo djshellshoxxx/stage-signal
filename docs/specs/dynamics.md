@@ -111,6 +111,11 @@ about +2 dBTP (measured 2.1 dBTP). The spec's "-1 dBTP in qualified true-peak mo
 - `DriftController`: |measured| <= 200 ppm -> gentle correction (slew <= 10 ppm per update, 2 ppm deadband), `inPerOut = 1 + applied*1e-6` for the resampler.
   Beyond 200 ppm -> `error=true`, state Error, the already applied correction is kept and nothing larger is applied; clears below 180 ppm. Updates are expected about 1 Hz.
 - `DelayCompensation`: `lookahead + filter + codecPriming` samples; `audioPtsNs(outIndex)` subtracts the total, or delay video by `videoPtsOffsetNs()`. Do one, not both.
+- `AnalysisWorker` reports processed audio at the capture sample index and timestamp of the delayed content (REQ-R03).
+  It uses the actual dynamics prepare delay, including the true-peak detector when enabled. It drops zero padding at the start of each
+  contiguous segment and marks its first delivered block as discontinuous. A reset discards the preceding segment's pending DSP tail.
+  Raw analysis keeps the ingress clock. Absent or unrepresentable capture timestamps stay invalid. The current raw-pipe FFmpeg writers
+  still need to consume this timing before end-to-end A/V sync can be verified.
 - `LinearResampler`: Q32 fixed-point phase, chunk-independent bit-exact output, allocation-free, one frame zero history at start. End-to-end simulation: +150 ppm device
   over 2 minutes, 18.2 ms uncorrected vs 4.4 ms residual after the controller (the estimate needs 20 s to become valid, then slews in).
 
@@ -157,7 +162,7 @@ The app applies the pref at start only; the dynamics processing delay is not yet
 ss::dynamics::DynamicsProcessor dyn;
 dyn.setParams(params);                              // defaults = section 12; returns ParamReport (what was clamped)
 auto info = dyn.prepare({.sampleRateHz=48000, .inChannels=2, .monoToStereo=false}).value();   // PrepareInfo
-// info.outChannels, info.processingDelaySamples (= lookahead frames)
+// info.outChannels, info.processingDelaySamples (lookahead and optional detector delay)
 auto dc = ss::dynamics::makeDelayCompensation(info, filterSamples, codecPrimingSamples);
 // DSP worker thread, per AudioBlock from capture->DSP queue (raw capture is analysed separately, before dynamics)
 dyn.process(block.interleaved, outBuf, block.frames);   // false until first prepare() adopted

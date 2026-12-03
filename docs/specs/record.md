@@ -74,7 +74,9 @@ settings cannot change between Preparing and Recording. Low-but-sufficient disk 
 ## Journal and recovery
 
 * `JournalWriter` appends one line per event: `SSJ1 <crc32 hex> <json>` (Begin, Open, Progress heartbeat after each
-  durable flush every 1 s, Close, Marker, Gap, End). `FileJournalSink` does fwrite + fflush + fsync/_commit.
+  durable flush every 1 s, Close, Marker, Gap, End). `FileJournalSink` exclusively opens a fresh journal per session
+  at a UTF-8 path and preserves occupied files and links. It writes and syncs each line on the open handle and reports
+  failures from the write, flush or fsync/_commit.
 * `parseJournal` tolerates a torn last line (`tornTail`) and counts corrupt lines elsewhere.
 * `recoverFromJournal(text, IRecoveryFs&)` repairs **only what is provably complete**: closed segments with matching
   size are `Complete`; the active WAV segment is `RecoveredWav` (header sizes patched, trailing partial frame
@@ -84,6 +86,9 @@ settings cannot change between Preparing and Recording. Low-but-sufficient disk 
 * WAV writer: 68-byte header, sizes patched at every 1 s flush, so a crash loses at most ~1 s and the file stays
   readable by tools that trust the header. Capture discontinuities are filled with silence and journaled (`Gap`);
   overlaps are trimmed. Disk-full surfaces `DiskFull`, earlier segments stay recoverable.
+  Creation reserves a new segment leaf exclusively. A collision preserves the existing file or link and returns an error
+  to the caller through `start` or `write`. The WAV segment backend and its repair operations accept UTF-8 folder paths.
+  The output directory and its parents are assumed to stay under trusted control during recording and recovery.
 
 ## ffmpeg command (`FfmpegCommandBuilder::buildRecord`)
 

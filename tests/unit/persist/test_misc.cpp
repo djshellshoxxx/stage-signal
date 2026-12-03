@@ -198,6 +198,24 @@ TEST_CASE("REQ-B03: settings reject plain secrets, bad references and URLs") {
     CHECK_FALSE(settingsFromJson(std::string(2u << 20, ' ')).ok());
 }
 
+TEST_CASE("REQ-B03: malformed settings versions and format tags return errors") {
+    for (const auto& version : {json(4294967297ull), json(-4294967295ll), json(1.5), json(true)}) {
+        const json settings{{"format", "stagesignal-settings"}, {"schema", version}};
+        INFO(settings.dump());
+        CHECK_FALSE(settingsFromJson(settings.dump()).ok());
+    }
+    CHECK_FALSE(settingsFromJson(R"({"format":1,"schema":1})").ok());
+}
+
+TEST_CASE("REQ-B03: a literal NUL cannot terminate settings JSON early") {
+    const auto settings = settingsToJson(LocalSettings{});
+    REQUIRE(settings.ok());
+    auto text = settings.value();
+    text.push_back('\0');
+    text += "{}";
+    CHECK_FALSE(settingsFromJson(text).ok());
+}
+
 TEST_CASE("REQ-X01: missing settings file yields defaults; settings are saved atomically") {
     MemFileSystem fs; fs.createDirs("/cfg");
     auto r = loadSettings(fs, "/cfg/none.json");
@@ -266,4 +284,127 @@ TEST_CASE("REQ-X01: MemFileSystem fault injection semantics") {
     fs.reboot();
     CHECK(fs.get("/d/a") == "ABCDE");                // torn write
     CHECK_FALSE(fs.writeFile("/nodir/x", "a", true).ok());
+}
+
+TEST_CASE("REQ-X01: native exclusive creation preserves existing linked files") {
+    namespace fsys = std::filesystem;
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const fsys::path root = fsys::temp_directory_path() / ("ss_exclusive_test_" + stamp);
+    REQUIRE(fsys::create_directory(root));
+    struct Cleanup {
+        fsys::path dir;
+        ~Cleanup() { std::error_code ec; fsys::remove_all(dir, ec); }
+    } cleanup{root};
+    StdFileSystem fs;
+    const auto original = root / "original";
+    REQUIRE(fs.writeFile(original.u8string(), "original contents", true).ok());
+    const auto verifyOccupied = [&](const fsys::path& occupied) {
+        const auto result = fs.writeNewFile(occupied.u8string(), "replacement", true);
+        REQUIRE(result.ok());
+        CHECK_FALSE(result.value());
+        const auto read = fs.readFile(original.u8string(), 64);
+        REQUIRE(read.ok());
+        CHECK(read.value() == "original contents");
+    };
+    const auto occupiedDir = root / "directory";
+    REQUIRE(fsys::create_directory(occupiedDir));
+    const auto dirResult = fs.writeNewFile(occupiedDir.u8string(), "unused", true);
+    CHECK_FALSE((dirResult.ok() && dirResult.value()));
+    CHECK(fsys::is_directory(occupiedDir));
+    const auto destination = root / fsys::u8path(u8"r\u00e9glages");
+    const auto hard = root / fsys::u8path(u8"r\u00e9glages.tmp");
+    std::error_code ec;
+    fsys::create_hard_link(original, hard, ec);
+    REQUIRE_FALSE(ec);
+    verifyOccupied(hard);
+    REQUIRE(atomicWriteFile(fs, destination.u8string(), "updated").ok());
+    REQUIRE(fs.readFile(destination.u8string(), 64).value() == "updated");
+    CHECK(fs.readFile(original.u8string(), 64).value() == "original contents");
+    CHECK(fsys::equivalent(original, hard));
+    const auto link = root / "symbolic-link";
+    fsys::create_symlink(original, link, ec);
+#if defined(_WIN32)
+    if (ec) return; // symbolic links can require extra privileges; the hard-link check always runs
+#else
+    REQUIRE_FALSE(ec);
+#endif
+    verifyOccupied(link);
+    CHECK(fsys::is_symlink(link));
+    fsys::remove(original);
+    // A dangling link is occupied too.
+    const auto dangling = fs.writeNewFile(link.u8string(), "replacement", true);
+    CHECK_FALSE((dangling.ok() && dangling.value()));
+    CHECK(fsys::is_symlink(link));
+    CHECK_FALSE(fsys::exists(original));
+}
+
+TEST_CASE("REQ-X01: exclusive publication preserves occupied leaves and exposes a complete new file") {
+    namespace fsys = std::filesystem;
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = fsys::temp_directory_path() / ("ss_publish_test_" + stamp);
+    REQUIRE(fsys::create_directory(root));
+    struct Cleanup {
+        fsys::path dir;
+        ~Cleanup() { std::error_code ec; fsys::remove_all(dir, ec); }
+    } cleanup{root};
+
+    const auto stage = (root / "stage").u8string();
+    const auto target = root / fsys::u8path(u8"r\u00e9cup.show");
+    StdFileSystem fs;
+    REQUIRE(fs.writeFile(stage, "complete", true).ok());
+    SUBCASE("ordinary file") {
+        REQUIRE(fs.writeFile(target.u8string(), "another writer", true).ok());
+        CHECK_FALSE(fs.publishNewFile(stage, target.u8string()).ok());
+        CHECK(fs.readFile(target.u8string(), 64).value() == "another writer");
+    }
+    SUBCASE("directory") {
+        REQUIRE(fsys::create_directory(target));
+        CHECK_FALSE(fs.publishNewFile(stage, target.u8string()).ok());
+        CHECK(fsys::is_directory(target));
+    }
+    SUBCASE("hard link to an existing file") {
+        const auto original = root / "original";
+        REQUIRE(fs.writeFile(original.u8string(), "original contents", true).ok());
+        fsys::create_hard_link(original, target);
+        CHECK_FALSE(fs.publishNewFile(stage, target.u8string()).ok());
+        CHECK(fsys::equivalent(original, target));
+        CHECK(fs.readFile(target.u8string(), 64).value() == "original contents");
+        CHECK(fs.readFile(original.u8string(), 64).value() == "original contents");
+    }
+    SUBCASE("symbolic link to an existing or missing file") {
+        const auto referent = root / "referent";
+        bool existing = false;
+        SUBCASE("existing referent") {
+            REQUIRE(fs.writeFile(referent.u8string(), "original contents", true).ok());
+            existing = true;
+        }
+        SUBCASE("missing referent") {}
+        std::error_code ec;
+        fsys::create_symlink(referent, target, ec);
+#if defined(_WIN32)
+        if (ec == std::errc::operation_not_permitted || ec.value() == 1314) return; // ERROR_PRIVILEGE_NOT_HELD
+#endif
+        REQUIRE_FALSE(ec);
+        CHECK_FALSE(fs.publishNewFile(stage, target.u8string()).ok());
+        CHECK(fsys::is_symlink(target));
+        CHECK(fsys::read_symlink(target) == referent);
+        if (existing) {
+            CHECK(fs.readFile(referent.u8string(), 64).value() == "original contents");
+            CHECK(fs.readFile(target.u8string(), 64).value() == "original contents");
+        } else CHECK_FALSE(fsys::exists(referent));
+    }
+    CHECK(fs.readFile(stage, 64).value() == "complete");
+    const auto vacant = (root / fsys::u8path(u8"copie-\u00e9")).u8string();
+    REQUIRE(fs.publishNewFile(stage, vacant).ok());
+    CHECK(fs.readFile(vacant, 64).value() == "complete");
+    CHECK_FALSE(fs.exists(stage));
+}
+
+TEST_CASE("REQ-X01: in-memory exclusive publication preserves a directory at the destination") {
+    MemFileSystem fs;
+    REQUIRE(fs.createDirs("/d/occupied").ok());
+    REQUIRE(fs.writeFile("/d/staged", "complete", true).ok());
+    CHECK_FALSE(fs.publishNewFile("/d/staged", "/d/occupied").ok());
+    CHECK(fs.get("/d/staged") == "complete");
+    CHECK(fs.listDir("/d/occupied").ok());
 }

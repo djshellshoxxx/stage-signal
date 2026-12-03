@@ -86,6 +86,7 @@ struct OutputView {
     int width = 0, height = 0;
     std::uint64_t framesRendered = 0, framesDropped = 0;
     bool blackout = false;
+    bool showBpmKey = false;
 };
 
 struct PerfView {

@@ -15,6 +15,7 @@
 namespace ss::app {
 
 // Implemented by recorders/encoders. Called on the ANALYSIS thread: copy into your own ring and return at once.
+// Processed timestamps and indices describe the delayed content. The raw view is the current ingress block.
 class IProcessedAudioConsumer {
 public:
     virtual ~IProcessedAudioConsumer() = default;
@@ -56,6 +57,7 @@ public:
 
 private:
     bool ensurePrepared(const AudioBlockView& v);
+    void processDynamics(const AudioBlockView& raw);
     AudioIngress& in_;
     const ss::IClock& clock_;
     ss::audio::Analyzer analyzer_;
@@ -64,8 +66,9 @@ private:
     std::vector<float> out_;                       // preallocated at prepare
     std::atomic<bool> truePeakLimiter_{false};     // read at the next prepare only (a running session keeps its engine)
     std::uint32_t preparedRate_ = 0, preparedCh_ = 0, outCh_ = 0;
+    std::uint32_t processingDelayFrames_ = 0, paddingFrames_ = 0;
     Generation preparedGen_ = 0;
-    bool havePrepared_ = false;
+    bool havePrepared_ = false, preparedTruePeak_ = false, processedDiscontinuity_ = false;
     ss::LatestMailbox<ss::FeatureSnapshot> features_;
     ss::LatestMailbox<ss::render::AudioVisualInput> visual_;
     std::atomic<ss::Ns> lastBlockNs_{0};

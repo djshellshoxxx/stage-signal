@@ -20,7 +20,8 @@ struct RedactionResult {
 //     (the app name) and replaces deeper segments (stream keys); for other schemes replaces key-looking segments.
 //  2. Filesystem usernames in /Users/<n>/, /home/<n>/, C:\Users\<n>\ -> <user>.
 //  3. Secret-like option values: key=, token=, passphrase=, password=, secret=, auth=, "password": "...",
-//     CLI form -passphrase value, and "Bearer <token>" / "Basic <token>".
+//     CLI form -passphrase value, and standalone "Bearer <token>". Unquoted Authorization: and
+//     Proxy-Authorization: header values are redacted through the end of the line.
 RedactionResult redact(const std::string& in);
 inline std::string redactText(const std::string& in) { return redact(in).text; }
 inline bool containsSecret(const std::string& in) { return redact(in).replacements > 0; }

@@ -30,7 +30,7 @@ struct OutputSpec { OutputId id = 0; std::uint32_t width = 800, height = 600; in
 // Outputs without an entry use the compositor default (text on, everything else off).
 struct OutputPolicyEntry { OutputId id = 0; ss::compose::OutputPolicy policy; };
 
-// One published text change, handed from the control side to the RENDER thread (newest wins). `target` selects the
+// One published banner change, handed from the control side to the RENDER thread. `target` selects the
 // outputs that change (kAllOutputs = every output); outputs not targeted keep whatever text they already show.
 struct TextRequest {
     std::uint64_t seq = 0;
@@ -64,8 +64,9 @@ public:
     void setLayerSource(IRenderLayerSource* s) { layers_ = s; }       // before the thread starts
     // Any thread. Applied by the render thread at the next frame boundary.
     void setPolicies(std::vector<OutputPolicyEntry> entries);
-    // Any thread. `seq` must increase with every request; the render thread applies each output at most once per seq.
-    void publishText(std::shared_ptr<const TextRequest> r) { text_.publish(std::move(r)); }
+    // Any thread. Assign increasing sequence numbers; each output applies only its newest request.
+    // A null request cancels pending delivery without clearing text that has already been rendered.
+    void publishText(std::shared_ptr<const TextRequest> request);
 
     // RENDER thread. Renders and publishes one frame per output. Returns the number of frames published.
     std::size_t renderFrame();
@@ -95,7 +96,8 @@ private:
         std::uint64_t textSeq = 0;                  // last TextRequest applied
         ss::compose::OverlayInfo overlay;           // BPM/key/clip info refreshed every frame
     };
-    void applyStaged();
+    using OutputText = std::map<OutputId, std::shared_ptr<const TextRequest>>;
+    std::shared_ptr<const OutputText> applyStaged();
     void ensureScene(OutputRender& o, std::unique_ptr<ss::render::SceneRenderer>& r, std::uint32_t& cur,
                      std::uint32_t wantId, const SceneTable& table, PixelBuffer& frame);
 
@@ -109,7 +111,10 @@ private:
     std::atomic<double> targetFps_{25.0};
     std::atomic<std::uint32_t> tint_{0};
 
-    LatestShared<TextRequest> text_;
+    LatestShared<OutputText> text_;                     // immutable desired banner per configured output
+    std::uint64_t textSeqFloor_ = 0;                    // barrier on reconfiguration or cancellation
+    std::mutex textPublishMutex_;                       // serializes publishers and setOutputs only
+    std::shared_ptr<const TextRequest> latestText_;     // re-applied to matching outputs on reconfiguration
     std::mutex policyMutex_;
     std::vector<OutputPolicyEntry> policies_;
     std::atomic<std::uint64_t> policyVersion_{0};

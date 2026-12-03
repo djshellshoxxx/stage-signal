@@ -1,9 +1,11 @@
 #include "ss/record/wav.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include "ss/base/utf8.hpp"
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -12,11 +14,48 @@
 
 namespace ss::record {
 namespace {
+namespace fsys = std::filesystem;
+
 void put16(std::string& s, std::uint32_t v) { s.push_back(char(v & 0xFF)); s.push_back(char((v >> 8) & 0xFF)); }
 void put32(std::string& s, std::uint32_t v) { for (int i = 0; i < 4; ++i) s.push_back(char((v >> (8 * i)) & 0xFF)); }
 std::uint32_t get16(const std::string& s, std::size_t at) { return std::uint8_t(s[at]) | (std::uint32_t(std::uint8_t(s[at + 1])) << 8); }
 std::uint32_t get32(const std::string& s, std::size_t at) { return get16(s, at) | (get16(s, at + 2) << 16); }
 Error diskErr(const char* what) { return makeError(ErrorCategory::DiskFull, what, Recoverability::OperatorAction); }
+
+fsys::path segmentPath(const std::string& dir, const std::string& name) {
+    if (name.empty() || name == "." || name.find_first_of("/\\:") != std::string::npos ||
+        name.find("..") != std::string::npos || name.find('\0') != std::string::npos ||
+        dir.find('\0') != std::string::npos || !utf8::isValid(name) || !utf8::isValid(dir))
+        return {};
+    return fsys::u8path(dir) / fsys::u8path(name);
+}
+
+#ifdef _WIN32
+constexpr auto kCreateMode = L"wbxN";
+constexpr auto kReadMode = L"rbN";
+constexpr auto kPatchMode = L"r+bN";
+#else
+constexpr auto kCreateMode = "wbx";
+constexpr auto kReadMode = "rb";
+constexpr auto kPatchMode = "r+b";
+#endif
+
+struct OpenedFile {
+    FILE* file;
+    int error;
+};
+
+OpenedFile openNative(const fsys::path& path, const fsys::path::value_type* mode) {
+    if (path.empty()) return {nullptr, EINVAL};
+#ifdef _WIN32
+    FILE* file = nullptr;
+    const int error = _wfopen_s(&file, path.c_str(), mode);
+    return {file, error};
+#else
+    FILE* file = std::fopen(path.c_str(), mode);
+    return {file, file ? 0 : errno};
+#endif
+}
 
 int seek64(FILE* f, std::uint64_t off, int whence) {
 #ifdef _WIN32
@@ -138,49 +177,44 @@ void pcm24FromFloat(const float* in, std::size_t n, std::uint8_t* out) {
 }
 
 // ---- StdioRecorderFs ---------------------------------------------------------------------------------------------
-std::string StdioRecorderFs::path(const std::string& name) const {
-    if (name.empty() || name.find('/') != std::string::npos || name.find('\\') != std::string::npos || name.find("..") != std::string::npos)
-        return std::string();
-    return (std::filesystem::path(dir_) / name).string();
-}
 Result<std::unique_ptr<ISegmentFile>> StdioRecorderFs::createFile(const std::string& name) {
-    const std::string p = path(name);
+    const auto p = segmentPath(dir_, name);
     if (p.empty()) return makeError(ErrorCategory::InvalidArgument, "invalid file name");
-    FILE* f = std::fopen(p.c_str(), "wb");
-    if (!f) return makeError(ErrorCategory::PermissionDenied, "cannot create the recording file", Recoverability::OperatorAction);
-    return std::unique_ptr<ISegmentFile>(new StdioFile(f));
+    const auto opened = openNative(p, kCreateMode);
+    if (opened.error == EEXIST) return makeError(ErrorCategory::InvalidArgument, "recording segment already exists");
+    if (opened.error == ENOSPC) return diskErr("cannot create the recording file: disk full");
+    if (!opened.file) return makeError(ErrorCategory::PermissionDenied, "cannot create the recording file", Recoverability::OperatorAction);
+    return std::unique_ptr<ISegmentFile>(new StdioFile(opened.file));
 }
 bool StdioRecorderFs::fileSize(const std::string& name, std::uint64_t& size) {
-    const std::string p = path(name);
+    const auto p = segmentPath(dir_, name);
     std::error_code ec;
     if (p.empty()) return false;
-    const auto s = std::filesystem::file_size(p, ec);
+    const auto s = fsys::file_size(p, ec);
     if (ec) return false;
     size = s;
     return true;
 }
 Result<std::string> StdioRecorderFs::readPrefix(const std::string& name, std::size_t n) {
-    const std::string p = path(name);
-    FILE* f = p.empty() ? nullptr : std::fopen(p.c_str(), "rb");
+    FILE* f = openNative(segmentPath(dir_, name), kReadMode).file;
     if (!f) return makeError(ErrorCategory::PermissionDenied, "cannot read the file");
     std::string buf(n, '\0');
-    buf.resize(std::fread(&buf[0], 1, n, f));
+    buf.resize(std::fread(buf.data(), 1, n, f));
     std::fclose(f);
     return buf;
 }
 Status StdioRecorderFs::patch(const std::string& name, std::uint64_t offset, const std::string& bytes) {
-    const std::string p = path(name);
-    FILE* f = p.empty() ? nullptr : std::fopen(p.c_str(), "r+b");
+    FILE* f = openNative(segmentPath(dir_, name), kPatchMode).file;
     if (!f) return makeError(ErrorCategory::PermissionDenied, "cannot open the file for repair");
     const bool ok = seek64(f, offset, SEEK_SET) == 0 && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
     const bool closed = std::fclose(f) == 0;
     return ok && closed ? okStatus() : Status(diskErr("could not repair the file"));
 }
 Status StdioRecorderFs::truncate(const std::string& name, std::uint64_t newSize) {
-    const std::string p = path(name);
+    const auto p = segmentPath(dir_, name);
     std::error_code ec;
     if (p.empty()) return makeError(ErrorCategory::InvalidArgument, "invalid file name");
-    std::filesystem::resize_file(p, newSize, ec);
+    fsys::resize_file(p, newSize, ec);
     return ec ? Status(diskErr("could not truncate the file")) : okStatus();
 }
 
@@ -198,8 +232,14 @@ Status AudioOnlyRecorder::start() {
         return makeError(ErrorCategory::InvalidArgument, "profile is not an audio-only profile");
     Status s = journal_.begin(sessionId_, profile_.hash(), ProfileKind::AudioOnlyWav, wallStart_ / kNsPerMs);
     if (!s.ok()) return s;
+    s = openSegment(seg_.currentIndex());
+    if (!s.ok()) {
+        file_.reset();
+        (void)journal_.end(false, "could not open first segment", mediaNs());
+        return s;
+    }
     running_ = true;
-    return openSegment(seg_.currentIndex());
+    return okStatus();
 }
 
 Status AudioOnlyRecorder::openSegment(std::uint32_t idx) {

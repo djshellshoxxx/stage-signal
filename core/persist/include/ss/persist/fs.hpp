@@ -19,8 +19,20 @@ public:
     virtual Result<std::string> readFile(const std::string& path, std::uint64_t maxBytes) = 0;
     // Creates or truncates. flush=true asks for the data to be pushed to stable storage before returning.
     virtual Status writeFile(const std::string& path, const std::string& data, bool flush) = 0;
+    // Exclusively create a new leaf, then write its contents. True means written and closed,
+    // false means occupied (including a link); both a collision and a failed open preserve it.
+    // Implementations handle partial writes themselves. A crash can leave a partial new file.
+    virtual Result<bool> writeNewFile(const std::string&, const std::string&, bool) {
+        return makeError(ErrorCategory::UnsupportedCapability, "exclusive file creation is unavailable");
+    }
     // Atomically replaces `to` with `from` (same directory / filesystem).
     virtual Status rename(const std::string& from, const std::string& to) = 0;
+    // Atomically publish a closed, caller-owned regular file at a vacant sibling name.
+    // Failure preserves the staged file and the destination. On success the destination is
+    // committed and the caller must leave the staged name alone (cleanup is best effort).
+    virtual Status publishNewFile(const std::string&, const std::string&) {
+        return makeError(ErrorCategory::UnsupportedCapability, "exclusive file publication is unavailable");
+    }
     virtual Status remove(const std::string& path) = 0;          // idempotent
     virtual bool exists(const std::string& path) = 0;
     virtual Result<std::vector<std::string>> listDir(const std::string& dir) = 0;   // file names, sorted
@@ -31,19 +43,22 @@ std::string parentDir(const std::string& path);                 // "" when there
 std::string baseName(const std::string& path);
 std::string joinPath(const std::string& dir, const std::string& name);
 
-// std::filesystem implementation. flush=true flushes the stream; an fsync-capable adapter belongs to the app layer.
+// Native backend. writeFile(flush=true) flushes the C++ stream. writeNewFile(flush=true)
+// additionally syncs the original open handle before close.
 class StdFileSystem final : public IFileSystem {
 public:
     Result<std::string> readFile(const std::string& path, std::uint64_t maxBytes) override;
     Status writeFile(const std::string& path, const std::string& data, bool flush) override;
+    Result<bool> writeNewFile(const std::string& path, const std::string& data, bool flush) override;
     Status rename(const std::string& from, const std::string& to) override;
+    Status publishNewFile(const std::string& staged, const std::string& destination) override;
     Status remove(const std::string& path) override;
     bool exists(const std::string& path) override;
     Result<std::vector<std::string>> listDir(const std::string& dir) override;
     Status createDirs(const std::string& dir) override;
 };
 
-// In-memory filesystem with fault injection, used by every persistence test.
+// Single-threaded in-memory filesystem with fault injection for persistence tests.
 //  - Every mutating call (writeFile, rename, remove) increments opCount().
 //  - A Fault at op N either simulates a crash (torn write for writeFile, nothing for rename/remove, then every call
 //    fails until reboot()) or a DiskFull error (partial file left behind for writeFile).
@@ -56,7 +71,9 @@ public:
 
     Result<std::string> readFile(const std::string& path, std::uint64_t maxBytes) override;
     Status writeFile(const std::string& path, const std::string& data, bool flush) override;
+    Result<bool> writeNewFile(const std::string& path, const std::string& data, bool flush) override;
     Status rename(const std::string& from, const std::string& to) override;
+    Status publishNewFile(const std::string& staged, const std::string& destination) override;
     Status remove(const std::string& path) override;
     bool exists(const std::string& path) override;
     Result<std::vector<std::string>> listDir(const std::string& dir) override;

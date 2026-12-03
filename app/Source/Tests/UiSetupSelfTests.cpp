@@ -1,4 +1,6 @@
 // Owner: ui-setup. Self-tests for the Setup tab and the first-run wizard. Fake adapters only; nothing transmits.
+#include <array>
+#include <memory>
 #include <string>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "App/AppController.h"
@@ -112,6 +114,98 @@ SelfTestResult setupPanelWithController() {
     return {};
 }
 
+SelfTestResult overlayFollowsOutputSnapshot() {
+    UiModel model;
+    SetupPanel panel(model);
+    panel.setBounds(0, 0, 800, 456);
+
+    auto* first = dynamic_cast<juce::Button*>(panel.control("setup.out.0.overlay"));
+    auto* second = dynamic_cast<juce::Button*>(panel.control("setup.out.1.overlay"));
+    if (!first || !second) return fail("output overlay controls missing");
+
+    constexpr OutputId firstId = 7, secondId = 13;
+    const auto publish = [&](bool firstOn, bool secondOn) {
+        auto snapshot = std::make_shared<UiSnapshot>();
+        snapshot->outputs.push_back(OutputView{firstId, "First", RouteKind::Audience, 800, 600, 0, 0, false, firstOn});
+        snapshot->outputs.push_back(OutputView{secondId, "Second", RouteKind::Audience, 800, 600, 0, 0, false, secondOn});
+        model.publish(snapshot);
+        model.poll();
+    };
+
+    publish(true, false);
+    if (!first->getToggleState() || second->getToggleState()) return fail("overlay controls do not match the first snapshot");
+    if (model.inbox().pending() != 0) return fail("snapshot refresh emitted an action");
+
+    publish(false, true);
+    if (first->getToggleState() || !second->getToggleState()) return fail("overlay state did not follow the second snapshot by output");
+    if (model.inbox().pending() != 0) return fail("snapshot refresh emitted an action");
+
+    ss::Action action;
+    click(*first);
+    if (!model.inbox().pop(action) || action.actionId != ss::id(ss::ActionId::ToggleOverlayBpmKey) ||
+        action.source != ss::ActionSource::Ui || action.target != firstId || action.value < 0.5 || !second->getToggleState())
+        return fail("first output did not request overlay on independently");
+    click(*second);
+    if (!model.inbox().pop(action) || action.actionId != ss::id(ss::ActionId::ToggleOverlayBpmKey) ||
+        action.source != ss::ActionSource::Ui || action.target != secondId || action.value >= 0.5 || !first->getToggleState())
+        return fail("second output did not request overlay off independently");
+    if (model.inbox().pending() != 0) return fail("an output click emitted more than one action");
+    return {};
+}
+
+SelfTestResult visualOutputRoutesExposeControls() {
+    UiModel model;
+    SetupPanel panel(model);
+    panel.setBounds(0, 0, 800, 456);
+
+    struct RouteFixture { RouteKind kind; OutputId id; const char* label; bool visual; };
+    constexpr std::array<RouteFixture, 4> routes{{
+        {RouteKind::Audience, 7, "audience", true},
+        {RouteKind::Independent, 13, "independent", true},
+        {RouteKind::Duplicate, 17, "duplicate", true},
+        {RouteKind::Controls, 21, "controls", false},
+    }};
+    auto snapshot = std::make_shared<UiSnapshot>();
+    for (const auto& route : routes) {
+        snapshot->outputs.push_back(OutputView{route.id, "Output", route.kind, 800, 600});
+        snapshot->prefs.emplace_back("display.output." + std::to_string(route.id), "saved-display");
+    }
+    model.publish(snapshot);
+    model.poll();
+    if (model.inbox().pending() != 0) return fail("route snapshot emitted an action");
+
+    for (std::size_t i = 0; i < routes.size(); ++i) {
+        const auto& route = routes[i];
+        const std::string prefix = "setup.out." + std::to_string(i) + ".";
+        auto* open = panel.control(juce::String(prefix + "open"));
+        auto* close = panel.control(juce::String(prefix + "close"));
+        auto* restore = panel.control(juce::String(prefix + "restore"));
+        auto* overlay = dynamic_cast<juce::Button*>(panel.control(juce::String(prefix + "overlay")));
+        if (!open || !close || !restore || !overlay) return fail("route row controls missing");
+        if (open->isVisible() != route.visual || close->isVisible() != route.visual ||
+            restore->isVisible() != route.visual || overlay->isVisible() != route.visual ||
+            open->isEnabled() != route.visual || close->isEnabled() ||
+            restore->isEnabled() != route.visual || overlay->isEnabled() != route.visual)
+            return fail(std::string(route.label) + " row has incorrect window or overlay controls");
+        if (route.visual) {
+            click(*overlay);
+            ss::Action action;
+            if (!model.inbox().pop(action) || action.actionId != ss::id(ss::ActionId::ToggleOverlayBpmKey) ||
+                action.source != ss::ActionSource::Ui || action.target != route.id || action.value < 0.5)
+                return fail(std::string(route.label) + " overlay action did not target its own output");
+        }
+    }
+    if (model.inbox().pending() != 0) return fail("route controls emitted extra actions");
+
+    for (std::size_t i = 0; i < routes.size(); ++i) {
+        auto* name = dynamic_cast<juce::Label*>(panel.control(juce::String("setup.out." + std::to_string(i) + ".name")));
+        const auto label = juce::String("Output (") + routes[i].label + ")";
+        if (!name || !name->isVisible() || !name->getText().startsWith(label))
+            return fail(std::string("route label missing for ") + routes[i].label);
+    }
+    return {};
+}
+
 SelfTestResult displayGuard() {
     AdapterSet adapters = makeFakeAdapterSet(/*withSine=*/false);
     AppConfig cfg;
@@ -153,6 +247,8 @@ void registerUiSetupSelfTests(SelfTestRegistry& r) {
         return SelfTestResult{true, "saved step resumes; malformed progress rejected"};
     });
     r.add("ui-setup: setup panel with controller", setupPanelWithController);
+    r.add("ui-setup: overlay follows output snapshot", overlayFollowsOutputSnapshot);
+    r.add("ui-setup: visual output routes expose controls", visualOutputRoutesExposeControls);
     r.add("ui-setup: audience display guard", displayGuard);
     r.add("ui-setup: audience topology safety", [] {
         juce::Displays::Display controls{}, audienceDisplay{};

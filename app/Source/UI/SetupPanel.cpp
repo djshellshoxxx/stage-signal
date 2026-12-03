@@ -100,16 +100,18 @@ public:
 
         for (int i = 0; i < kMaxOutputRows; ++i) {
             auto& r = rows_[static_cast<std::size_t>(i)];
+            const std::string rowId = "setup.out." + std::to_string(i);
             r.name = std::make_unique<juce::Label>();
             r.open = std::make_unique<juce::TextButton>();
             r.close = std::make_unique<juce::TextButton>();
             r.restore = std::make_unique<juce::TextButton>();
             r.overlay = std::make_unique<juce::ToggleButton>();
+            r.name->setComponentID(juce::String(rowId + ".name"));
             note(*r.name);
-            add(*r.open, ("setup.out." + std::to_string(i) + ".open").c_str());
-            add(*r.close, ("setup.out." + std::to_string(i) + ".close").c_str());
-            add(*r.overlay, ("setup.out." + std::to_string(i) + ".overlay").c_str());
-            add(*r.restore, ("setup.out." + std::to_string(i) + ".restore").c_str());
+            add(*r.open, (rowId + ".open").c_str());
+            add(*r.close, (rowId + ".close").c_str());
+            add(*r.overlay, (rowId + ".overlay").c_str());
+            add(*r.restore, (rowId + ".restore").c_str());
             r.restore->setButtonText("Select saved");
             r.restore->onClick = [this, i] { restoreRow(i); };
             r.open->setButtonText("Open on display");
@@ -322,20 +324,33 @@ private:
             if (shown >= kMaxOutputRows) break;
             auto& r = rows_[static_cast<std::size_t>(shown++)];
             r.id = o.id;
-            const bool audience = o.kind == RouteKind::Audience;
+            const char* visualKind = nullptr;
+            switch (o.kind) {
+                case RouteKind::Audience: visualKind = "audience"; break;
+                case RouteKind::Duplicate: visualKind = "duplicate"; break;
+                case RouteKind::Independent: visualKind = "independent"; break;
+                case RouteKind::Controls: break;
+            }
+            const bool visual = visualKind != nullptr;
+            const bool open = visual && outputs_.isOpen(o.id);
+            const bool canRestore = visual && !open && savedDisplays_.count(o.id) != 0;
             juce::String label = o.label.empty() ? juce::String("Output " + std::to_string(o.id)) : juce::String(o.label);
-            if (audience && !outputs_.isOpen(o.id) && savedDisplays_.count(o.id)) label += " (saved display; confirm before opening)";
-            r.name->setText(label + (audience ? " (audience)" : " (controls)") + ", " + juce::String(o.width) + "x" + juce::String(o.height),
+            label += " (";
+            label += visual ? visualKind : "controls";
+            label += ")";
+            if (canRestore) label += " (saved display; confirm before opening)";
+            r.name->setText(label + ", " + juce::String(o.width) + "x" + juce::String(o.height),
                             juce::dontSendNotification);
             r.name->setVisible(true);
-            r.open->setVisible(audience);
-            r.close->setVisible(audience);
-            r.restore->setVisible(audience);
-            r.restore->setEnabled(!outputs_.isOpen(o.id) && savedDisplays_.count(o.id));
-            r.open->setEnabled(!outputs_.isOpen(o.id));
-            r.close->setEnabled(outputs_.isOpen(o.id));
-            r.overlay->setVisible(true);
-            r.overlay->setToggleState(false, juce::dontSendNotification);
+            r.open->setVisible(visual);
+            r.close->setVisible(visual);
+            r.restore->setVisible(visual);
+            r.overlay->setVisible(visual);
+            r.open->setEnabled(visual && !open);
+            r.close->setEnabled(open);
+            r.restore->setEnabled(canRestore);
+            r.overlay->setEnabled(visual);
+            r.overlay->setToggleState(visual && o.showBpmKey, juce::dontSendNotification);
         }
     }
 

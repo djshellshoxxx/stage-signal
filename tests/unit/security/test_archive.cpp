@@ -97,3 +97,28 @@ TEST_CASE("REQ-S14: extraction budget stops a header that lies about size") {
     CHECK(b.totalWritten() == 150);
     CHECK_FALSE(b.begin(7).ok());
 }
+
+TEST_CASE("REQ-S14: header and listing enforce the same exact ratio boundary") {
+    ArchiveLimits limits;
+    limits.maxRatio = 3;
+    limits.ratioFloorBytes = 5;
+    for (std::uint64_t size = 0; size <= 12; ++size) {
+        for (std::uint64_t compressed = 0; compressed <= 4; ++compressed) {
+            const bool allowed = size == 0 || (compressed > 0 &&
+                (size <= limits.ratioFloorBytes || size <= compressed * limits.maxRatio));
+            CAPTURE(size);
+            CAPTURE(compressed);
+            CHECK(checkArchiveHeader(1, size, compressed, limits).ok() == allowed);
+            CHECK(validateArchive({file("sample", size, compressed)}, limits).ok() == allowed);
+        }
+    }
+    CHECK_FALSE(validateArchive({file("a", 5, 1), file("b", 5, 2)}, limits).ok());
+    limits.maxRatio = 0;
+    CHECK_FALSE(checkArchiveHeader(0, 0, 0, limits).ok());
+    CHECK_FALSE(validateArchive({}, limits).ok());
+}
+
+TEST_CASE("REQ-S14: compressed size totals must fit the archive header") {
+    CHECK(validateArchive({file("a", 1, UINT64_MAX - 1), file("b", 1, 1)}).ok());
+    CHECK_FALSE(validateArchive({file("a", 1, UINT64_MAX), file("b", 1, 1)}).ok());
+}

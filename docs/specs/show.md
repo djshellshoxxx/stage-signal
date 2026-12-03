@@ -8,6 +8,18 @@ Spec coverage: UJ-02..04; REQ-S01..S04, S12, D08, D09 (engine side only), D11, A
 section 11 blackout controls (action semantics only); section 14 precedence (blackout wins over cues); T-SHOW.
 Additions from DEC-13: **Energy Arc driven auto show** and **Undo/Redo + A/B snapshots**.
 
+## Output overlay state (REQ-A09, REQ-X01)
+
+`ToggleOverlayBpmKey` is a show-document edit. Its finite normalised value selects off (<0.5) or on
+(>=0.5), for one logical output or `kAllOutputs`. Duplicate outputs retain their own overlay policy even
+when their scene mirrors another output. Unknown targets and values outside 0..1 are rejected before
+changing state. Accepted edits use the normal action queue, revision and trigger semantics. The existing
+`OutputDef::showBpmKey` field carries the result through save, autosave and plugin state; no schema change
+is needed. `OutputState::showBpmKey` publishes the effective value for UI and renderer readback.
+
+Acceptance: targeted/all-output changes, duplicate independence, invalid input, scheduled application,
+document restore and UI readback. Loading another show must replace the router's logical output policy.
+
 ## 1. Model
 
 ```

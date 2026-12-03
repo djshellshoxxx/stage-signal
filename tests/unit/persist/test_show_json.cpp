@@ -106,6 +106,16 @@ TEST_CASE("REQ-S14: unknown executable behaviour is rejected") {
         auto j = fx::toJ(fx::sampleDoc()); j["metadata"] = {{"a", {{"b", json::array({{{"exec", "calc"}}})}}}};
         CHECK_FALSE(showFromJson(j.dump()).ok());
     }
+    SUBCASE("executable key buried in an unsupported field") {
+        auto j = fx::toJ(fx::sampleDoc());
+        j["optional"] = json::array({{{"ScRiPt", "x"}}});
+        CHECK_FALSE(showFromJson(j.dump()).ok());
+    }
+    SUBCASE("executable key inside a tempo override") {
+        auto j = fx::toJ(fx::sampleDoc());
+        j["tempoOverride"] = {{"bpm", 120}, {"source", "manual"}, {"exec", "x"}};
+        CHECK_FALSE(showFromJson(j.dump()).ok());
+    }
     SUBCASE("unknown scene kind (unknown renderer behaviour)") { auto j = fx::toJ(fx::sampleDoc()); j["scenes"][0]["kind"] = "shaderProgram"; CHECK_FALSE(showFromJson(j.dump()).ok()); }
     SUBCASE("unknown midi action id") { auto j = fx::toJ(fx::sampleDoc()); j["midi"][0]["actionId"] = 99999; CHECK_FALSE(showFromJson(j.dump()).ok()); }
     SUBCASE("unknown transition") { auto j = fx::toJ(fx::sampleDoc()); j["cues"][0]["transition"] = "morph"; CHECK_FALSE(showFromJson(j.dump()).ok()); }
@@ -274,6 +284,28 @@ TEST_CASE("REQ-S14: writer refuses documents that fail validation") {
     CHECK_FALSE(showToJson(doc).ok());
 }
 
+TEST_CASE("REQ-S14: a literal NUL cannot terminate show or metadata JSON early") {
+    const auto doc = fx::sampleDoc();
+    auto text = fx::toJ(doc).dump();
+    text.push_back('\0');
+    text += "{}";
+    CHECK_FALSE(showFromJson(text).ok());
+    CHECK_FALSE(peekSchema(text).ok());
+
+    JsonWriteOptions options;
+    options.extras.metadataJson = "{}";
+    options.extras.metadataJson.push_back('\0');
+    options.extras.metadataJson += "{}";
+    CHECK_FALSE(showToJson(doc, options).ok());
+
+    options.extras.metadataJson = R"({"marker":"\u0000"})";
+    const auto saved = showToJson(doc, options);
+    REQUIRE(saved.ok());
+    const auto loaded = showFromJson(saved.value());
+    REQUIRE(loaded.ok());
+    CHECK(loaded.value().extras.metadataJson == options.extras.metadataJson);
+}
+
 TEST_CASE("REQ-S13: peekSchema reads the version without building a document") {
     const auto text = showToJson(fx::sampleDoc()).value();
     const auto v = peekSchema(text);
@@ -325,6 +357,8 @@ TEST_CASE("REQ-A06: out-of-range or malformed overrides are rejected before anyt
     CHECK(with("keyOverride", {{"tonic", 11}, {"minor", false}}).ok());
     CHECK_FALSE(with("keyOverride", {{"tonic", 12}, {"minor", false}}).ok());
     CHECK_FALSE(with("keyOverride", {{"tonic", -1}, {"minor", false}}).ok());
+    CHECK_FALSE(with("keyOverride", {{"tonic", 4294967299ull}, {"minor", false}}).ok());
+    CHECK_FALSE(with("keyOverride", {{"tonic", -4294967293ll}, {"minor", false}}).ok());
     CHECK_FALSE(with("keyOverride", {{"tonic", 3}, {"minor", "yes"}}).ok());
     // the writer refuses a document it could not read back
     auto doc = fx::sampleDoc();

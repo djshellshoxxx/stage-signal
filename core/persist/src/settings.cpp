@@ -63,13 +63,19 @@ Result<std::string> settingsToJson(const LocalSettings& s) {
 
 Result<LocalSettings> settingsFromJson(const std::string& text) {
     if (text.size() > kMaxSettingsBytes) return makeError(ErrorCategory::ResourceExhausted, "settings file too large");
+    if (text.find('\0') != std::string::npos) return makeError(ErrorCategory::DecodeFailure, "settings file contains a NUL byte");
     json j = json::parse(text, nullptr, false);
-    if (j.is_discarded() || !j.is_object() || j.value("format", std::string()) != "stagesignal-settings")
+    if (j.is_discarded() || !j.is_object())
         return makeError(ErrorCategory::DecodeFailure, "settings file is not valid");
     LocalSettings s;
     try {
-        s.schema = j.at("schema").get<std::uint32_t>();
-        if (s.schema > kSettingsSchema) return makeError(ErrorCategory::SchemaUnsupported, "settings were written by a newer version");
+        if (j.value("format", std::string()) != "stagesignal-settings")
+            return makeError(ErrorCategory::DecodeFailure, "settings file is not valid");
+        const auto& version = j.at("schema");
+        if (!version.is_number_unsigned()) return makeError(ErrorCategory::DecodeFailure, "settings schema is malformed");
+        const auto schema = version.get<std::uint64_t>();
+        if (schema > kSettingsSchema) return makeError(ErrorCategory::SchemaUnsupported, "settings were written by a newer version");
+        s.schema = static_cast<std::uint32_t>(schema);
         s.recordingFolder = j.value("recordingFolder", std::string());
         s.lastShowPath = j.value("lastShowPath", std::string());
         if (j.contains("deviceHints")) {

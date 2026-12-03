@@ -85,10 +85,14 @@ ss::Result<std::uint64_t> FsyncDurableFileSystem::freeBytes(const std::string& d
 bool FsyncDurableFileSystem::folderWritable(const std::string& dir) {
     const juce::File d = fileOf(dir);
     if (!d.isDirectory()) return false;
-    const juce::File t = d.getNonexistentChildFile(".ss-probe", ".tmp", false);
-    const bool ok = t.create().wasOk();
-    if (ok) t.deleteFile();
-    return ok;
+    const auto first = ss::persist::joinPath(dir, ".ss-probe.tmp");
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const auto path = attempt == 0 ? first : first + "." + std::to_string(attempt);
+        const auto created = writeNewFile(path, "x", false);
+        if (!created.ok()) return false;
+        if (created.value()) return remove(path).ok();
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

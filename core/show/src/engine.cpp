@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 
@@ -95,7 +96,7 @@ bool handledId(std::uint32_t raw) {
         case ActionId::Undo: case ActionId::Redo:
         case ActionId::SnapshotStoreA: case ActionId::SnapshotStoreB:
         case ActionId::SnapshotRecallA: case ActionId::SnapshotRecallB:
-        case ActionId::SelectOutput:
+        case ActionId::SelectOutput: case ActionId::ToggleOverlayBpmKey:
             return true;
         default:
             return false;
@@ -660,7 +661,12 @@ struct ShowEngine::Impl {
             }
             case ActionId::SelectOutput:
                 if (a.value == -1.0) return {};
-                if (!isInteger(a.value) || a.value < 0 || routeOf(static_cast<OutputId>(a.value)) == npos) return "unknown output";
+                if (!isInteger(a.value) || a.value < 0 || a.value > std::numeric_limits<OutputId>::max() ||
+                    routeOf(static_cast<OutputId>(a.value)) == npos) return "unknown output";
+                return {};
+            case ActionId::ToggleOverlayBpmKey:
+                if (!std::isfinite(a.value) || a.value < 0.0 || a.value > 1.0) return "value out of range";
+                if (a.target != kAllOutputs && routeOf(a.target) == npos) return "unknown output";
                 return {};
             default: return {};
         }
@@ -1021,6 +1027,13 @@ struct ShowEngine::Impl {
                 selectedOutput_ = a.value == -1.0 ? kAllOutputs : static_cast<OutputId>(a.value);
                 dirty_ = true;
                 break;
+            case ActionId::ToggleOverlayBpmKey:
+                for (auto& output : doc_.outputs) {
+                    if (a.target != kAllOutputs && output.id != a.target) continue;
+                    const bool visible = a.value >= 0.5;
+                    if (output.showBpmKey != visible) { output.showBpmKey = visible; dirty_ = true; }
+                }
+                break;
             default: break;
         }
     }
@@ -1085,6 +1098,7 @@ struct ShowEngine::Impl {
             const Root& r = roots_[rt.rootIdx];
             OutputState o;
             o.id = doc_.outputs[oi].id;
+            o.showBpmKey = doc_.outputs[oi].showBpmKey;
             o.mirrorOf = rt.isRoot ? 0 : r.id;
             o.hasScene = r.has; o.sceneId = r.sceneId;
             double prog = 1.0;

@@ -183,6 +183,48 @@ TEST_CASE("REQ-X01: oversize files are refused before they are read") {
     CHECK(r.error().category == ErrorCategory::ResourceExhausted);
 }
 
+TEST_CASE("REQ-X01: save preserves a primary file too large to inspect") {
+    Env e;
+    auto show = fx::toJ(fx::sampleDoc("future show"));
+    show["schema"]["major"] = 2;
+    show["metadata"]["payload"] = std::string(model::Limits::kMaxJsonBytes, 'a');
+    const auto existing = makeEnvelope(show.dump(), "save", 1);
+    e.fs.put(kPath, existing);
+
+    const auto status = e.saveNamed("replacement");
+    REQUIRE_FALSE(status.ok());
+    CHECK(status.error().category == ErrorCategory::ResourceExhausted);
+    CHECK(e.fs.get(kPath) == existing);
+}
+
+TEST_CASE("REQ-X01: save protects newer raw JSON with BOM and whitespace") {
+    Env e;
+    auto show = fx::toJ(fx::sampleDoc("future show"));
+    const std::string prefix = "\xEF\xBB\xBF \n";
+    const auto current = prefix + show.dump();
+    e.fs.put(kPath, current);
+    CHECK(e.store.load().ok());
+    show["schema"]["major"] = 2;
+    const auto future = prefix + show.dump();
+    e.fs.put(kPath, future);
+    CHECK_FALSE(e.saveNamed("replacement").ok());
+    CHECK(e.fs.get(kPath) == future);
+    show["schema"]["major"] = UINT32_MAX;
+    const auto farFuture = makeEnvelope(show.dump(), "save", 1);
+    e.fs.put(kPath, farFuture);
+    CHECK_FALSE(e.saveNamed("replacement").ok());
+    CHECK(e.fs.get(kPath) == farFuture);
+
+    auto futureEnvelope = makeEnvelope(fx::toJ(fx::sampleDoc()).dump(), "save", 1);
+    futureEnvelope.replace(std::string("STAGESIGNAL-SAVE ").size(), 1, "2");
+    e.fs.put(kPath, futureEnvelope);
+    CHECK_FALSE(e.saveNamed("replacement").ok());
+    CHECK(e.fs.get(kPath) == futureEnvelope);
+    const auto loaded = e.store.load();
+    REQUIRE_FALSE(loaded.ok());
+    CHECK(loaded.error().category == ErrorCategory::SchemaUnsupported);
+}
+
 TEST_CASE("REQ-X01: a file written by a newer format is never overwritten or silently skipped") {
     Env e;
     auto j = fx::toJ(fx::sampleDoc("future"));
@@ -217,11 +259,13 @@ TEST_CASE("REQ-X01: invalid document is rejected before touching the filesystem"
     CHECK(e.loadedName() == "good");
 }
 
-TEST_CASE("REQ-X01: stale temp files from a crash are cleaned up by the next save") {
+TEST_CASE("REQ-X01: stale temp files from a crash are preserved by the next save") {
     Env e;
     e.fs.put(std::string(kPath) + ".tmp", "partial");
     REQUIRE(e.saveNamed("x").ok());
-    CHECK_FALSE(e.fs.exists(std::string(kPath) + ".tmp"));
+    CHECK(e.fs.get(std::string(kPath) + ".tmp") == "partial");
+    CHECK(e.loadedName() == "x");
+    CHECK_FALSE(e.fs.exists(std::string(kPath) + ".tmp.1"));
 }
 
 TEST_CASE("REQ-X01: envelope detects length and checksum errors") {
@@ -237,4 +281,68 @@ TEST_CASE("REQ-X01: envelope detects length and checksum errors") {
     CHECK_FALSE(openEnvelope("").ok());
     CHECK_FALSE(openEnvelope("STAGESIGNAL-SAVE 1 kind=save").ok());
     CHECK(openEnvelope(body).value() == body);   // raw JSON accepted (checksum-less)
+}
+
+TEST_CASE("REQ-X01: atomic replacement preserves a pre-existing temporary file") {
+    MemFileSystem fs;
+    fs.put("settings", "old settings");
+    fs.put("settings.tmp", "existing file");
+    const auto result = atomicWriteFile(fs, "settings", "updated settings");
+    REQUIRE(result.ok());
+    CHECK(fs.get("settings.tmp") == "existing file");
+    CHECK(fs.get("settings") == "updated settings");
+}
+
+TEST_CASE("REQ-X01: exclusive creation distinguishes occupied files and directories from failed writes") {
+    MemFileSystem fs;
+    fs.put("file", "original");
+    REQUIRE(fs.createDirs("directory").ok());
+    for (const auto* occupied : {"file", "directory"}) {
+        const auto result = fs.writeNewFile(occupied, "unused", true);
+        REQUIRE(result.ok());
+        CHECK_FALSE(result.value());
+    }
+    CHECK(fs.get("file") == "original");
+    MemFileSystem::Fault f;
+    f.atOp = fs.opCount() + 1;
+    f.kind = MemFileSystem::FaultKind::DiskFull;
+    fs.setFault(f);
+    const auto failed = fs.writeNewFile("new", "new contents", true);
+    REQUIRE_FALSE(failed.ok());
+    CHECK(failed.error().category == ErrorCategory::DiskFull);
+    CHECK_FALSE(fs.exists("new"));
+    const auto retry = fs.writeNewFile("new", "retry", true);
+    REQUIRE(retry.ok());
+    CHECK(retry.value());
+    CHECK(fs.get("new") == "retry");
+}
+
+TEST_CASE("REQ-X01: an interrupted autosave keeps the committed recovery and can be retried") {
+    Env e;
+    REQUIRE(e.store.writeRecovery(fx::sampleDoc("committed")).ok());
+    MemFileSystem::Fault f;
+    f.atOp = e.fs.opCount() + 1;
+    e.fs.setFault(f);
+    CHECK_FALSE(e.store.writeRecovery(fx::sampleDoc("interrupted")).ok());
+    e.fs.reboot();
+    const auto before = e.store.loadFile(e.store.recoveryPath());
+    REQUIRE(before.ok());
+    CHECK(before.value().parsed.doc.name == "committed");
+    REQUIRE(e.store.writeRecovery(fx::sampleDoc("retried")).ok());
+    const auto after = e.store.loadFile(e.store.recoveryPath());
+    REQUIRE(after.ok());
+    CHECK(after.value().parsed.doc.name == "retried");
+}
+
+
+TEST_CASE("REQ-X01: all occupied temporary siblings leave the destination intact") {
+    MemFileSystem fs;
+    fs.put("settings", "old settings");
+    fs.createDirs("settings.tmp");
+    for (int n = 1; n < 16; ++n) fs.put("settings.tmp." + std::to_string(n), "keep");
+    const auto result = atomicWriteFile(fs, "settings", "updated settings");
+    REQUIRE_FALSE(result.ok());
+    CHECK(result.error().category == ErrorCategory::ResourceExhausted);
+    CHECK(fs.get("settings") == "old settings");
+    for (int n = 1; n < 16; ++n) CHECK(fs.get("settings.tmp." + std::to_string(n)) == "keep");
 }

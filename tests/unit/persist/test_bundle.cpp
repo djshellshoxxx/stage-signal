@@ -83,6 +83,40 @@ TEST_CASE("REQ-S13: identical media content is stored once") {
     CHECK(plan.value().members.size() == 3);
 }
 
+TEST_CASE("REQ-S13: deduplicated media prefers a known size over a legacy unspecified size") {
+    auto doc = fx::sampleDoc();
+    const auto known = doc.media[0];
+    auto legacy = known;
+    legacy.id = 8;
+    legacy.relativePath = "media/copy.mp4";
+    legacy.byteSize = 0;
+
+    SUBCASE("known-size reference first") { doc.media = {known, legacy}; }
+    SUBCASE("known-size reference last") { doc.media = {legacy, known}; }
+
+    const auto plan = planBundle(doc, all());
+    REQUIRE(plan.ok());
+    const auto& members = plan.value().members;
+    REQUIRE(members.size() == 3);
+    CHECK(members[2].size == known.byteSize);
+    CHECK(members[2].mediaId == known.id);
+    CHECK(plan.value().totalBytes == members[0].size + members[1].size + known.byteSize);
+
+    const auto manifest = parseManifest(members[0].content);
+    REQUIRE(manifest.ok());
+    REQUIRE(manifest.value().find(members[2].path));
+    CHECK(manifest.value().find(members[2].path)->size == known.byteSize);
+
+    const auto imported = importBundleShow(members[1].content, manifest.value());
+    REQUIRE(imported.ok());
+    REQUIRE(imported.value().doc.media.size() == 2);
+    for (std::size_t i = 0; i < doc.media.size(); ++i) {
+        CHECK(imported.value().doc.media[i].id == doc.media[i].id);
+        CHECK(imported.value().doc.media[i].byteSize == doc.media[i].byteSize);
+        CHECK(imported.value().doc.media[i].relativePath == members[2].path);
+    }
+}
+
 TEST_CASE("REQ-S13: planner warns about fields that look like secrets, without echoing them") {
     auto doc = fx::sampleDoc();
     doc.messages[0].utf8 = "wifi token=abcdef123456";
@@ -211,6 +245,70 @@ TEST_CASE("REQ-S14: tampered manifest or show.json is rejected on import") {
         CHECK_FALSE(parseManifest(m.dump()).ok());
         CHECK_FALSE(parseManifest(std::string(2u << 20, ' ')).ok());
     }
+}
+
+TEST_CASE("REQ-S14: manifest validates integer types and member identity") {
+    const auto plan = planBundle(fx::sampleDoc(), all());
+    REQUIRE(plan.ok());
+    const auto manifest = json::parse(plan.value().members[0].content);
+    for (const auto& version : {json(4294967297ull), json(-4294967295ll), json(1.5), json(true)}) {
+        auto m = manifest;
+        m["bundleVersion"] = version;
+        INFO(m["bundleVersion"].dump());
+        CHECK_FALSE(parseManifest(m.dump()).ok());
+    }
+    for (const auto& size : {json(-1), json(10.5), json(true)}) {
+        auto m = manifest;
+        m["members"][1]["size"] = size;
+        CHECK_FALSE(parseManifest(m.dump()).ok());
+    }
+    auto m = manifest;
+    m["show"]["schema"]["major"] = 4294967297ull;
+    CHECK_FALSE(parseManifest(m.dump()).ok());
+    m = manifest;
+    m["excludedMedia"] = {{"id", 7}};
+    CHECK_FALSE(parseManifest(m.dump()).ok());
+    m = manifest;
+    m["members"].push_back(m["members"][0]);
+    CHECK_FALSE(parseManifest(m.dump()).ok());
+    m = manifest;
+    m["members"][1]["kind"] = "show";
+    CHECK_FALSE(parseManifest(m.dump()).ok());
+    m = manifest;
+    m["members"][1]["sha256"] = std::string(64, 'A');
+    CHECK_FALSE(parseManifest(m.dump()).ok());
+}
+
+TEST_CASE("REQ-S14: bundle import verifies the show checksum and media sizes") {
+    const auto plan = planBundle(fx::sampleDoc(), all());
+    REQUIRE(plan.ok());
+    const auto& show = plan.value().members[1].content;
+    auto manifest = parseManifest(plan.value().members[0].content);
+    REQUIRE(manifest.ok());
+    auto tampered = json::parse(show);
+    tampered["name"] = "changed";
+    CHECK_FALSE(importBundleShow(tampered.dump(), manifest.value()).ok());
+    manifest.value().members[1].size += 1;
+    CHECK_FALSE(importBundleShow(show, manifest.value()).ok());
+
+    auto doc = fx::sampleDoc();
+    auto second = doc.media[0];
+    second.id = 8;
+    ++second.byteSize;
+    doc.media.push_back(second);
+    CHECK_FALSE(planBundle(doc, all()).ok());
+    doc.media.pop_back();
+    doc.media[0].byteSize = (1ull << 30) + 1;
+    CHECK_FALSE(planBundle(doc, all()).ok());
+}
+
+TEST_CASE("REQ-S14: a literal NUL cannot terminate the manifest early") {
+    const auto plan = planBundle(fx::sampleDoc(), all());
+    REQUIRE(plan.ok());
+    auto text = plan.value().members[0].content;
+    text.push_back('\0');
+    text += "{}";
+    CHECK_FALSE(parseManifest(text).ok());
 }
 
 TEST_CASE("REQ-S13: bundle path allowlist") {

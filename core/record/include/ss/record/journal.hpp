@@ -27,7 +27,7 @@ public:
     ~FileJournalSink() override;
     FileJournalSink(const FileJournalSink&) = delete;
     FileJournalSink& operator=(const FileJournalSink&) = delete;
-    Status open(const std::string& path);                      // append mode
+    Status open(const std::string& path);                      // exclusively create a new journal at this UTF-8 path
     Status appendLine(const std::string& line) override;       // fwrite + fflush + fsync/_commit
     void close();
 private:

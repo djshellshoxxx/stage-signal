@@ -210,7 +210,7 @@ Show Doctor (section 9), live status (thread heartbeats, queue fill, xruns, drop
 
 ### 5.7 Help tab
 
-Topic list (the 14 topics in spec 19: display roles, gain staging, BPM/key confidence, scene modes, live text, camera publication, MIDI learn and clock, lighting arm/blackout/timeouts, benchmark interpretation, recorder recovery, broadcast protocols/credentials, portable export, keyboard map, sanitised diagnostics), first-show walkthrough (6 screens), troubleshooting per device class, keyboard map (generated from the action registry, so it cannot drift), host-key conflicts note in plugin mode, About: version, build id, third-party notices, **source offer** (StageSignal is AGPL-3.0-or-later per DEC-05; the About page must give the repository URL so users can get the corresponding source), font and asset licences.
+Topic list (the 14 topics in spec 19: display roles, gain staging, BPM/key confidence, scene modes, live text, camera publication, MIDI learn and clock, lighting arm/blackout/timeouts, benchmark interpretation, recorder recovery, broadcast protocols/credentials, portable export, keyboard map, sanitised diagnostics), first-show walkthrough (6 screens), troubleshooting per device class, keyboard map (generated from the action registry, so it cannot drift), and host-key conflicts note in plugin mode. The About page shows the version and points to the project repository for third-party notices, including font and asset licenses. It reflects the commercial JUCE licensing and absence of a StageSignal source license grant recorded in [Distribution](../DISTRIBUTION.md).
 
 ## 6. Keyboard map
 
@@ -363,6 +363,8 @@ H tests run in CI under `xvfb-run` using the standalone binary's `--selftest` en
 | `ui: focus order` | traversal visits each tab's controls in the specified order; Ctrl+F6 groups; focus ring drawn for each |
 | `ui: accessibility tree` | every custom component returns a handler with non-empty name and a role; no crash with accessibility disabled |
 | `ui: wizard keyboard path` | complete all 8 steps with keys only; nothing transmitted; final state Off |
+| `ui-setup: overlay follows output snapshot` | each BPM/key overlay checkbox reflects its output state, refresh emits no actions, and each click targets its own output |
+| `ui-setup: visual output routes expose controls` | Audience, Independent, and Duplicate rows expose window and targeted overlay controls. The Controls row is informational |
 | `ui: blackout latch ui` | press each blackout, state latched, Restore enabled only then, announcement posted |
 | `ui: text publish isolation` | as section 11 |
 | `ui: imperfection invariants` | hit rects and layout identical with Clean mode on/off; none on strip controls |
@@ -396,4 +398,5 @@ H tests run in CI under `xvfb-run` using the standalone binary's `--selftest` en
 - **Setup > Audio:** "If audio is lost: keep the show running / show the idle screen" (`setup.audio.losspolicy`, pref `audio.losspolicy`, applied at once) and "True-peak limiter for recording" (`setup.audio.truepeak`, pref `dynamics.truepeak`, applies at the next start; the limiter itself is the opt-in described in `dynamics.md`).
 - **Media/Text:** "Show for" (until cleared, 5, 10, 30, 60 s), fade (none, 0.5, 1, 2 s) and "Scroll across" (`text.duration`, `text.fade`, `text.scroll`), used by the next Publish. `text.y` and `text.size` have no control yet (default bottom banner).
 - All go through `SetPref`, which now refuses a value outside each key's vocabulary (`AppShell.cpp`) instead of storing it. Tests: `audience: SetPref validates ...`, `audience: operator controls write the saved preferences`.
-- Not done: a Setup-tab indicator of the BPM/key overlay state per output (the toggle still always draws "off"), and persisting that toggle in the show file.
+- **Setup > Displays and audience outputs:** Each BPM/key overlay checkbox reads its state from the current snapshot for that output. Refreshing the snapshot leaves the action queue untouched. Clicking the checkbox requests the new state for that output.
+- Audience, Independent, and Duplicate rows have distinct labels and support opening a window on a confirmed display. The Controls row shows its label and dimensions.

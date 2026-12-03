@@ -16,9 +16,6 @@ std::string lowerAscii(std::string s) {
 bool isAlnum(char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0; }
 bool isSpace(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
 bool isIdentChar(char c) { return isAlnum(c) || c == '_' || c == '-' || c == '.'; }
-bool startsWithMarker(const std::string& s, std::size_t pos) {
-    return s.compare(pos, std::strlen(kRedactedMarker), kRedactedMarker) == 0;
-}
 
 // ---- 1. URLs ------------------------------------------------------------------------------------
 bool looksLikeKey(const std::string& seg) {
@@ -146,12 +143,17 @@ bool isWeakName(const std::string& n) { return n == "key" || n == "pass" || n ==
 bool isSecretName(const std::string& n) {
     static const char* exact[] = {"key", "apikey", "streamkey", "privatekey", "accesskey", "secretkey", "sharedkey",
         "authkey", "token", "accesstoken", "refreshtoken", "authtoken", "bearertoken", "idtoken", "secret",
-        "clientsecret", "password", "passwd", "pwd", "pass", "passphrase", "passcode", "auth", "authorization",
+        "clientsecret", "password", "passwd", "pwd", "pass", "passphrase", "passcode", "auth", "authorization", "proxyauthorization",
         "credential", "credentials", "streamid", "sig", "signature", "cookie", "setcookie", "sessionid"};
     for (const char* e : exact) if (n == e) return true;
     return endsWith(n, "password") || endsWith(n, "passphrase") || endsWith(n, "secret") || endsWith(n, "token") ||
            endsWith(n, "apikey") || endsWith(n, "streamkey") || endsWith(n, "privatekey") || endsWith(n, "accesskey") ||
            endsWith(n, "secretkey");
+}
+
+std::size_t skipHorizontalSpace(const std::string& in, std::size_t pos) {
+    while (pos < in.size() && (in[pos] == ' ' || in[pos] == '\t')) ++pos;
+    return pos;
 }
 
 bool isValueStop(char c) { return isSpace(c) || std::strchr("&,;\"')}]", c) != nullptr; }
@@ -173,11 +175,12 @@ std::string redactOptionValues(const std::string& in, int& count) {
         const std::string norm = normName(ident);
 
         // standalone "Bearer <token>"
-        if (norm == "bearer" && e < n && in[e] == ' ') {
-            std::size_t k = e + 1;
+        if (norm == "bearer") {
+            const auto start = skipHorizontalSpace(in, e);
+            std::size_t k = start;
             while (k < n && (isAlnum(in[k]) || std::strchr("._~+/=-", in[k]) != nullptr)) ++k;
-            if (k - (e + 1) >= 8) {
-                out.append(in, i, e + 1 - i);
+            if (start > e && k - start >= 8) {
+                out.append(in, i, start - i);
                 out += kRedactedMarker;
                 ++count;
                 i = k;
@@ -190,26 +193,35 @@ std::string redactOptionValues(const std::string& in, int& count) {
         bool quotedName = false;
         if (j < n && (in[j] == '"' || in[j] == '\'')) { quotedName = true; ++j; }
         std::size_t afterName = j;
-        while (j < n && (in[j] == ' ' || in[j] == '\t')) ++j;
+        j = skipHorizontalSpace(in, j);
         bool haveSep = false;
+        bool headerLine = false;
         if (j < n && (in[j] == '=' || in[j] == ':')) {
             const bool colon = in[j] == ':';
             if (colon && j + 2 < n && in[j + 1] == '/' && in[j + 2] == '/') { out.append(in, i, e - i); i = e; continue; }
             if (colon && isWeakName(norm) && !quotedName) { out.append(in, i, e - i); i = e; continue; }
+            // HTTP header values may contain quoted parameters, commas and whitespace.
+            // JSON keys and CLI options retain their own value delimiters.
+            if (colon && !quotedName && !dashed && (norm == "authorization" || norm == "proxyauthorization")) {
+                const auto name = lowerAscii(ident);
+                headerLine = nameEnd == e && (name == "authorization" || name == "proxy-authorization");
+            }
             haveSep = true;
             ++j;
         } else if (dashed && j > afterName) {
             haveSep = true;   // "-passphrase value"
         }
         if (!haveSep) { out.append(in, i, e - i); i = e; continue; }
-        while (j < n && (in[j] == ' ' || in[j] == '\t')) ++j;
+        j = skipHorizontalSpace(in, j);
         if (j >= n || in[j] == '\n' || in[j] == '\r') { out.append(in, i, e - i); i = e; continue; }
         if (dashed && in[j] == '-') { out.append(in, i, e - i); i = e; continue; }
 
         std::size_t vs = j, ve;
-        char quote = 0;
-        if (in[j] == '"' || in[j] == '\'') {
-            quote = in[j];
+        if (headerLine) {
+            ve = in.find_first_of("\r\n", vs);
+            if (ve == std::string::npos) ve = n;
+        } else if (in[j] == '"' || in[j] == '\'') {
+            const char quote = in[j];
             vs = j + 1;
             ve = vs;
             while (ve < n && in[ve] != quote && in[ve] != '\n') { if (in[ve] == '\\' && ve + 1 < n) ++ve; ++ve; }
@@ -218,18 +230,18 @@ std::string redactOptionValues(const std::string& in, int& count) {
             ve = vs;
             while (ve < n && !isValueStop(in[ve])) ++ve;
             const std::string v = lowerAscii(in.substr(vs, ve - vs));
-            if ((v == "bearer" || v == "basic" || v == "digest" || v == "token") && ve < n && in[ve] == ' ') {
-                std::size_t k = ve + 1;
+            if (v == "bearer" || v == "basic" || v == "digest" || v == "token") {
+                const auto start = skipHorizontalSpace(in, ve);
+                std::size_t k = start;
                 while (k < n && !isValueStop(in[k])) ++k;
-                if (k > ve + 1) ve = k;
+                if (start > ve && k > start) ve = k;
             }
         }
-        if (ve == vs || startsWithMarker(in, vs)) { out.append(in, i, ve > i ? ve - i : e - i); i = ve > i ? ve : e; continue; }
+        if (ve == vs || in.compare(vs, ve - vs, kRedactedMarker) == 0) { out.append(in, i, ve > i ? ve - i : e - i); i = ve > i ? ve : e; continue; }
         out.append(in, i, vs - i);
         out += kRedactedMarker;
         ++count;
         i = ve;
-        (void)quote;
     }
     return out;
 }

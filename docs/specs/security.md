@@ -20,7 +20,7 @@ characters, non-ASCII, leading `/` (absolute and UNC), `.`/`..`/empty/hidden/tra
 (CON, PRN, AUX, NUL, COM1-9, LPT1-9), depth over 8, characters outside `[A-Za-z0-9._-]`, symlink/reparse flag reported by the
 caller, duplicates after ASCII case folding, a file also used as a directory, directory flag mismatch.
 Bombs (checked from headers, before any payload is allocated): entry count (10,000), per-entry size (1 GiB), total (2 GiB),
-per-entry and overall compression ratio (100:1 above a 64 KiB floor), zero compressed bytes for non-empty data, u64 overflow.
+per-entry and overall compression ratio (100:1 above a 64 KiB floor, with an exact inclusive limit), zero compressed bytes for non-empty data, u64 overflow. A zero configured maximum ratio is invalid.
 `ExtractionBudget` then caps actual bytes written to the validated declarations.
 Endpoints: local content never allows a network protocol; streams allow `rtmps` and `srt` (plain `rtmp` only via
 `EndpointPolicy::allowPlainRtmp`); userinfo, query, fragment, stream keys in the path, bad hosts/ports are rejected, so keys
@@ -29,10 +29,10 @@ must be secret references.
 ## Failure behaviour
 `Result`/`Status` with `InvalidArgument`, `PermissionDenied` or `ResourceExhausted`. Error text never echoes the offending input.
 
-## Tests (tests/unit/security, 24 cases)
+## Tests (tests/unit/security, 29 cases)
 REQ-S14: hostile path corpus (traversal, drive, UNC, ADS, devices, unicode, controls), case-fold duplicates, symlink flag,
 count/size/ratio/overflow bombs, extraction budget, URL smuggling, endpoint allowlist, lighting destination, worker limits.
-REQ-B03: redaction corpus (URL, stream key, usernames, 12 option spellings), benign-text no-op, idempotency fuzz (400 seeded
+REQ-B03: redaction corpus (URL, stream key, usernames, option spellings and HTTP Authorization and Proxy-Authorization headers (all text through the next CR or LF) and quoted JSON fields), benign-text no-op, idempotency fuzz (400 seeded
 random strings), literal secret scrubbing, log sanitising, secret store. REQ-X04: socket declaration and audit.
 
 ## Integration API

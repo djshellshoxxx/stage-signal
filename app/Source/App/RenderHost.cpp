@@ -25,9 +25,33 @@ RenderHost::RenderHost(const ss::IClock& clock, BlackoutLatch& latch, const Late
     : clock_(clock), latch_(latch), show_(show), scenes_(scenes), features_(features), visual_(visual) {}
 
 void RenderHost::setOutputs(std::vector<OutputSpec> specs) {
+    // Fresh compositors start empty and inherit only the latest applicable request, as before.
+    std::lock_guard<std::mutex> textGuard(textPublishMutex_);
+    auto next = std::make_shared<OutputText>();
+    for (const auto& spec : specs) {
+        const bool applies = latestText_ && (latestText_->target == kAllOutputs || latestText_->target == spec.id);
+        next->emplace(spec.id, applies ? latestText_ : nullptr);
+    }
+    if (latestText_) textSeqFloor_ = latestText_->seq;
     std::lock_guard<std::mutex> g(stageMutex_);
+    text_.publish(std::move(next));
     staged_ = std::move(specs);
     haveStaged_ = true;
+}
+
+void RenderHost::publishText(std::shared_ptr<const TextRequest> request) {
+    std::lock_guard<std::mutex> g(textPublishMutex_);
+    if (request && request->seq <= textSeqFloor_) return;
+    if (!request && latestText_) textSeqFloor_ = latestText_->seq;
+    if (!request || !latestText_ || request->seq > latestText_->seq) latestText_ = request;
+    const auto current = text_.get();
+    if (!current) return;  // setOutputs applies the latest request on the first configuration
+    auto next = std::make_shared<OutputText>(*current);
+    for (auto& [id, pending] : *next) {
+        if (request && request->target != kAllOutputs && request->target != id) continue;
+        if (!request || !pending || request->seq > pending->seq) pending = request;
+    }
+    text_.publish(std::move(next));
 }
 
 void RenderHost::setPolicies(std::vector<OutputPolicyEntry> entries) {
@@ -57,11 +81,14 @@ void RenderHost::applyPolicies() {
     }
 }
 
-void RenderHost::applyStaged() {
+std::shared_ptr<const RenderHost::OutputText> RenderHost::applyStaged() {
     std::vector<OutputSpec> specs;
+    std::shared_ptr<const OutputText> text;
     {
         std::lock_guard<std::mutex> g(stageMutex_);
-        if (!haveStaged_) return;
+        // Capture pending text and its matching output configuration at the same frame boundary.
+        text = text_.get();
+        if (!haveStaged_) return text;
         specs = std::move(staged_);
         haveStaged_ = false;
     }
@@ -79,6 +106,7 @@ void RenderHost::applyStaged() {
         outputs_.swap(next);
     }
     appliedPolicyVersion_ = ~0ull;                 // new compositors: policies must be applied again
+    return text;
 }
 
 void RenderHost::ensureScene(OutputRender& o, std::unique_ptr<ss::render::SceneRenderer>& r, std::uint32_t& cur,
@@ -99,7 +127,7 @@ void RenderHost::ensureScene(OutputRender& o, std::unique_ptr<ss::render::SceneR
 std::size_t RenderHost::renderFrame() {
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
-    applyStaged();
+    const auto text = applyStaged();
     applyPolicies();
     const Ns now = clock_.nowMonotonic();
     const auto snap = show_.get();
@@ -112,14 +140,15 @@ std::size_t RenderHost::renderFrame() {
     std::vector<std::shared_ptr<OutputRender>> outs;
     { std::lock_guard<std::mutex> g(mapMutex_); outs = outputs_; }
 
-    const auto textReq = text_.get();
     std::size_t published = 0;
     for (auto& op : outs) {
         OutputRender& o = *op;
-        if (textReq && textReq->seq != o.textSeq) {         // REQ-S05: only a published request changes an output, and only a targeted one
-            o.textSeq = textReq->seq;
-            if (textReq->target == kAllOutputs || textReq->target == o.spec.id) {
-                if (textReq->clear) o.text.clear(); else (void) o.text.publish(textReq->item, now);
+        if (text) {
+            const auto it = text->find(o.spec.id);
+            if (it != text->end() && it->second && it->second->seq > o.textSeq) {
+                const auto& request = *it->second;
+                if (request.clear) o.text.clear(); else (void)o.text.publish(request.item, now);
+                o.textSeq = request.seq;
             }
         }
         o.text.purgeExpired(now);

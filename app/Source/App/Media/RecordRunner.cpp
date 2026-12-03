@@ -1,4 +1,5 @@
 #include "App/Media/RecordRunner.h"
+#include "Engine/Desktop/DesktopSystem.h"
 #include <algorithm>
 #include <juce_core/juce_core.h>
 #include "ss/record/ffmpeg_args.hpp"
@@ -53,9 +54,8 @@ void RecordRunner::begin(const MediaConfig& cfg, const FfmpegProbe* probe, std::
     in.path.exists = dirF.exists();
     in.path.isDirectory = dirF.isDirectory();
     if (in.path.isDirectory) {
-        auto probeFile = dirF.getChildFile(".ss_write_test");
-        in.path.writable = probeFile.replaceWithText("x");
-        probeFile.deleteFile();
+        FsyncDurableFileSystem disk;
+        in.path.writable = disk.folderWritable(dir_);
     }
     const auto fb = freeBytes();
     in.disk.valid = fb > 0;
